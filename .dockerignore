@@ -1,0 +1,7 @@
+bin/
+dist/
+data/
+**/node_modules
+*.test
+bench*.json
+.DS_Store

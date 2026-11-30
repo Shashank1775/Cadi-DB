@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "timestamp": "2026-11-30T19:09:35Z",
+  "go_version": "go1.27.4",
+  "goos": "darwin",
+  "goarch": "arm64",
+  "num_cpu": 8,
+  "config": {
+    "subcommand": "all",
+    "n": 200000,
+    "c": 8,
+    "value_size": 100,
+    "sync": "interval",
+    "quick": false,
+    "seed": 1,
+    "tables": 16
+  },
+  "engine": {
+    "write": {
+      "ops": 200000,
+      "seconds": 0.462126875,
+      "ops_per_sec": 432781.5818978284,
+      "p50_us": 12.25,
+      "p95_us": 25.333,
+      "p99_us": 37.875,
+      "max_us": 8581.375,
+      "errors": 0
+    },
+    "read": {
+      "ops": 200000,
+      "seconds": 0.184384209,
+      "ops_per_sec": 1084691.5854925516,
+      "p50_us": 4.666,
+      "p95_us": 12.042,
+      "p99_us": 52.417,
+      "max_us": 2412.708,
+      "errors": 0
+    }
+  },
+  "http": {
+    "target": "in-process",
+    "write": {
+      "ops": 50000,
+      "seconds": 0.428472541,
+      "ops_per_sec": 116693.59227386289,
+      "p50_us": 57,
+      "p95_us": 111.792,
+      "p99_us": 236.167,
+      "max_us": 5648.542,
+      "errors": 0
+    },
+    "read": {
+      "ops": 50000,
+      "seconds": 0.391201542,
+      "ops_per_sec": 127811.35714439489,
+      "p50_us": 47.083,
+      "p95_us": 114,
+      "p99_us": 276.083,
+      "max_us": 6827.875,
+      "errors": 0
+    }
+  },
+  "bloom": {
+    "keys": 200000,
+    "tables": 16,
+    "lookups": 100000,
+    "negative": {
+      "off": {
+        "ops": 100000,
+        "seconds": 1.144942292,
+        "ops_per_sec": 87340.64651006882,
+        "p50_us": 67.083,
+        "p95_us": 195.125,
+        "p99_us": 441.917,
+        "max_us": 3223.583,
+        "errors": 0,
+        "block_reads_per_lookup": 15.99704,
+        "bloom_checks": 0,
+        "bloom_negatives": 0,
+        "false_positives": 0
+      },
+      "on": {
+        "ops": 100000,
+        "seconds": 0.190180917,
+        "ops_per_sec": 525815.11109235,
+        "p50_us": 15.208,
+        "p95_us": 19.458,
+        "p99_us": 22.458,
+        "max_us": 7737.958,
+        "errors": 0,
+        "block_reads_per_lookup": 0.13099,
+        "bloom_checks": 1599704,
+        "bloom_negatives": 1586605,
+        "false_positives": 13099
+      },
+      "speedup": 6.020279584623098
+    },
+    "positive": {
+      "off": {
+        "ops": 100000,
+        "seconds": 0.625051,
+        "ops_per_sec": 159986.94506528266,
+        "p50_us": 31.875,
+        "p95_us": 143.209,
+        "p99_us": 329.875,
+        "max_us": 3250.458,
+        "errors": 0,
+        "block_reads_per_lookup": 8.51459,
+        "bloom_checks": 0,
+        "bloom_negatives": 0,
+        "false_positives": 0
+      },
+      "on": {
+        "ops": 100000,
+        "seconds": 0.1107555,
+        "ops_per_sec": 902889.6984799851,
+        "p50_us": 5.625,
+        "p95_us": 16.166,
+        "p99_us": 66.625,
+        "max_us": 2296.791,
+        "errors": 0,
+        "block_reads_per_lookup": 1.0617,
+        "bloom_checks": 851459,
+        "bloom_negatives": 745289,
+        "false_positives": 6170
+      },
+      "speedup": 5.643521089246132
+    }
+  }
+}

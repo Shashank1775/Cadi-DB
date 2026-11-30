@@ -1,0 +1,105 @@
+# On-disk format
+
+This is the byte-level layout of everything CadiCont writes to its data directory. You only need it if you are debugging a data directory, writing a tool that reads SSTables directly, or changing the engine.
+
+`uvarint` = `encoding/binary` `PutUvarint`/`Uvarint`.
+
+## 1. Files in the data directory
+
+| Name | Meaning |
+|---|---|
+| `LOCK` | process lock (flock) |
+| `MANIFEST` | current table set (JSON, section 5) |
+| `MANIFEST.tmp` | in-progress manifest write; deleted on Open if present |
+| `NNNNNN.log` | WAL file, number formatted `%06d` (more digits when > 999999) |
+| `NNNNNN.sst` | SSTable, same numbering |
+
+WALs and SSTs share one monotonically increasing file-number counter (starting at 1).
+Parse numbers with `strconv.ParseUint` on the stem; ignore files that don't match.
+
+## 2. Entry encoding (shared by WAL payloads and SST data blocks)
+
+```
+entry := kind:u8 | uvarint(len(key)) | uvarint(len(value)) | key | value
+kind  := 0 (delete/tombstone) | 1 (put)
+```
+For a delete, `len(value) = 0` and no value bytes follow.
+
+## 3. WAL record framing
+
+```
+record  := crc:u32 | len:u32 | payload[len]
+crc     := CRC32C(payload)
+payload := entry entry ...        // exactly one batch, entries in batch order, never empty
+```
+Replay of one file: read 8-byte header; stop (no error) if fewer than 8 bytes remain, if
+`len == 0 || len > MaxBatchBytes`, if fewer than `len` bytes remain, if the CRC mismatches, or if the
+payload fails to decode completely. Everything before the stopping point is applied. Replay then
+continues with the next WAL file (oldest-first by number).
+
+## 4. SSTable layout
+
+```
+[data block 0][crc32c(block 0):u32]
+[data block 1][crc32c(block 1):u32]
+...
+[bloom block][crc32c(bloom):u32]        // omitted entirely when no filter (bloomOff = bloomLen = 0)
+[index block][crc32c(index):u32]
+[footer: 48 bytes]
+```
+
+- **Data block**: entries (section 2) sorted strictly ascending by key, one entry per key. Append entries
+  until the block's byte length >= `BlockSize`, then cut. Every block holds >= 1 entry. Tombstones are
+  stored as kind 0. An SST is never written with zero entries.
+- **Bloom block**: `bitArray[nbytes] | k:u8`.
+  - `nbits = max(64, nKeys*bitsPerKey)` rounded up to a multiple of 8; `nbytes = nbits/8`.
+  - `k = clamp(round(bitsPerKey * 0.69), 1, 30)`.
+  - Hash: `h := fmix64(fnv1a64(key))`; `h1 := uint32(h)`; `h2 := uint32(h >> 32)`;
+    for `i := uint32(0); i < k; i++ { bit := (h1 + i*h2) % uint32(nbits); arr[bit/8] |= 1 << (bit%8) }`
+    (uint32 wrap-around arithmetic). Lookup tests the same bits; all set ⇒ maybe present.
+  - `fnv1a64`: offset basis `14695981039346656037`, prime `1099511628211` (same as `hash/fnv` New64a).
+  - `fmix64(x)`: `x ^= x>>33; x *= 0xff51afd7ed558ccd; x ^= x>>33; x *= 0xc4ceb9fe1a85ec53; x ^= x>>33`.
+  - Filter covers every key in the table, including tombstoned keys.
+- **Index block**:
+  ```
+  uvarint(len(smallest)) | smallest
+  uvarint(numBlocks)
+  numBlocks × ( uvarint(len(lastKey)) | lastKey | uvarint(offset) | uvarint(length) )
+  ```
+  `offset`/`length` locate the block bytes, **excluding** its trailing 4-byte CRC. Largest key of the
+  table = last block's `lastKey`.
+- **Footer** (exactly 48 bytes, six u64 LE): `bloomOff | bloomLen | indexOff | indexLen | entryCount | magic`.
+  `bloomLen`/`indexLen` exclude the CRC (the CRC sits at `off+len`). `entryCount` counts all entries
+  incl. tombstones. `magic = 0x544E4F4349444143` (= `binary.LittleEndian.Uint64([]byte("CADICONT"))`,
+  so the last 8 file bytes are ASCII `CADICONT`).
+- **Writer**: write to `NNNNNN.sst`, fsync the file before it is referenced by a MANIFEST.
+- **Reader**: open file, read footer, verify magic and size, read + CRC-check index and bloom into
+  memory, keep the file open, read data blocks with `ReadAt` into freshly allocated buffers and verify
+  CRC on every read. Any mismatch → error wrapping `ErrCorrupt`.
+
+## 5. MANIFEST (JSON)
+
+```json
+{"version":1,"next_file_num":42,"tables":[{"num":40,"seq":40,"tier":0},{"num":37,"seq":31,"tier":1}]}
+```
+- `version`: format version, always `1` (Open rejects others with `ErrCorrupt`).
+- `next_file_num`: next unused file number at write time.
+- `tables`: every live table, sorted by `seq` descending. `num` = file number, `seq` = shadowing
+  order (higher = newer), `tier` = size tier (0 = fresh flush).
+- Atomic write: write `MANIFEST.tmp` → `fsync` → close → `rename` to `MANIFEST` → `fsync` the directory.
+- Missing `MANIFEST` = empty table set (new database).
+
+## 6. Recovery procedure (Open)
+
+1. `MkdirAll(dir)`; acquire `LOCK`; delete `MANIFEST.tmp` if present.
+2. Read `MANIFEST` (if present); open every listed table (missing/corrupt ⇒ return `ErrCorrupt`).
+3. List the directory: delete every `*.sst` not in the manifest (orphans from crashed
+   flush/compaction); collect `*.log` numbers.
+4. `nextFileNum = max(manifest.next_file_num, highestFileNumberSeen + 1, 1)`.
+5. Replay all WALs oldest-first into one memtable (see the torn-tail rules in section 3).
+6. If that memtable is non-empty: write it as an SST (new file number, `seq = num`, tier 0),
+   commit MANIFEST (Flushes++).
+7. Delete all replayed WAL files. Create a fresh WAL with a new file number. Write the MANIFEST
+   (always at least once during Open so a new DB has one).
+8. Start the writer, flusher, syncer (SyncInterval only) and compactor goroutines; nudge the compactor.
+

@@ -1,0 +1,15 @@
+services:
+  cadicont:
+    build: .
+    image: cadicont:latest
+    ports:
+      - "7070:7070"
+    volumes:
+      - cadicont-data:/data
+    environment:
+      - CADICONT_SYNC=${CADICONT_SYNC:-always}
+      - CADICONT_TOKEN=${CADICONT_TOKEN:-}
+    restart: unless-stopped
+
+volumes:
+  cadicont-data: {}

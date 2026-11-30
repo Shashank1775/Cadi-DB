@@ -1,0 +1,37 @@
+# Build output
+/bin/
+/dist/
+/cadicont
+/cadibench
+*.exe
+*.test
+*.out
+
+# Database data directories
+/data/
+data/
+*.sst
+*.log
+MANIFEST
+MANIFEST.tmp
+LOCK
+cadibench-*/
+
+# Benchmark scratch output (curated results live in benchmarks/)
+/bench.json
+/bench-quick.json
+/bench-*.json
+*.prof
+*.pprof
+
+# Node
+node_modules/
+*.tgz
+npm-debug.log*
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+.env
