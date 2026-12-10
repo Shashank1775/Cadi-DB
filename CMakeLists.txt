@@ -51,6 +51,16 @@ add_library(lsm STATIC
 target_include_directories(lsm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lsm PUBLIC Threads::Threads PRIVATE Boost::json)
 
+# HTTP server.
+add_library(cadiserver STATIC
+  server/handler.cpp
+  server/http_server.cpp
+  server/json.cpp
+  server/util.cpp
+)
+target_include_directories(cadiserver PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(cadiserver PUBLIC lsm Boost::json Boost::headers)
+
 if(CADICONT_TESTS)
   find_package(Boost 1.83 CONFIG REQUIRED COMPONENTS unit_test_framework)
   enable_testing()
@@ -69,4 +79,14 @@ if(CADICONT_TESTS)
   )
   target_link_libraries(lsm_test PRIVATE lsm Boost::unit_test_framework)
   add_test(NAME lsm_test COMMAND lsm_test)
+
+  add_executable(server_test
+    tests/server_main_test.cpp
+    tests/server_body_test.cpp
+    tests/server_http_test.cpp
+    tests/server_json_test.cpp
+    tests/server_kv_test.cpp
+  )
+  target_link_libraries(server_test PRIVATE cadiserver Boost::unit_test_framework)
+  add_test(NAME server_test COMMAND server_test)
 endif()
