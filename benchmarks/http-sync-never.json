@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "timestamp": "2026-11-30T19:12:07Z",
-  "go_version": "go1.27.4",
-  "goos": "darwin",
-  "goarch": "arm64",
+  "timestamp": "2026-12-10T02:49:58Z",
+  "compiler": "clang 16.0.0",
+  "os": "darwin",
+  "arch": "arm64",
   "num_cpu": 8,
   "config": {
     "subcommand": "http",
@@ -19,22 +19,22 @@
     "target": "in-process",
     "write": {
       "ops": 50000,
-      "seconds": 0.413813917,
-      "ops_per_sec": 120827.25579284952,
-      "p50_us": 57.417,
-      "p95_us": 112.208,
-      "p99_us": 217.959,
-      "max_us": 3833.166,
+      "seconds": 0.307874792,
+      "ops_per_sec": 162403.68259834667,
+      "p50_us": 41.666,
+      "p95_us": 95.083,
+      "p99_us": 145.958,
+      "max_us": 2888.542,
       "errors": 0
     },
     "read": {
       "ops": 50000,
-      "seconds": 0.387823042,
-      "ops_per_sec": 128924.77904910044,
-      "p50_us": 51.125,
-      "p95_us": 114.167,
-      "p99_us": 221.417,
-      "max_us": 4545.167,
+      "seconds": 0.237676708,
+      "ops_per_sec": 210369.79357691205,
+      "p50_us": 37.625,
+      "p95_us": 44.042,
+      "p99_us": 49.542,
+      "max_us": 74.208,
       "errors": 0
     }
   }

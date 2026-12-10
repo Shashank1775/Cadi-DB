@@ -2,7 +2,8 @@
 
 This is the byte-level layout of everything CadiCont writes to its data directory. You only need it if you are debugging a data directory, writing a tool that reads SSTables directly, or changing the engine.
 
-`uvarint` = `encoding/binary` `PutUvarint`/`Uvarint`.
+All integers are little-endian. CRC = CRC-32C (Castagnoli). `uvarint` = LEB128 unsigned varint (7 bits
+per byte, low bits first, high bit set on every byte but the last; at most 10 bytes).
 
 ## 1. Files in the data directory
 
@@ -15,7 +16,7 @@ This is the byte-level layout of everything CadiCont writes to its data director
 | `NNNNNN.sst` | SSTable, same numbering |
 
 WALs and SSTs share one monotonically increasing file-number counter (starting at 1).
-Parse numbers with `strconv.ParseUint` on the stem; ignore files that don't match.
+The stem is parsed as an unsigned decimal number; files that don't match are ignored.
 
 ## 2. Entry encoding (shared by WAL payloads and SST data blocks)
 
@@ -54,10 +55,10 @@ continues with the next WAL file (oldest-first by number).
 - **Bloom block**: `bitArray[nbytes] | k:u8`.
   - `nbits = max(64, nKeys*bitsPerKey)` rounded up to a multiple of 8; `nbytes = nbits/8`.
   - `k = clamp(round(bitsPerKey * 0.69), 1, 30)`.
-  - Hash: `h := fmix64(fnv1a64(key))`; `h1 := uint32(h)`; `h2 := uint32(h >> 32)`;
-    for `i := uint32(0); i < k; i++ { bit := (h1 + i*h2) % uint32(nbits); arr[bit/8] |= 1 << (bit%8) }`
+  - Hash: `h = fmix64(fnv1a64(key))`; `h1 = (uint32_t)h`; `h2 = (uint32_t)(h >> 32)`;
+    `for (uint32_t i = 0; i < k; i++) { bit = (h1 + i*h2) % (uint32_t)nbits; arr[bit/8] |= 1 << (bit%8); }`
     (uint32 wrap-around arithmetic). Lookup tests the same bits; all set ⇒ maybe present.
-  - `fnv1a64`: offset basis `14695981039346656037`, prime `1099511628211` (same as `hash/fnv` New64a).
+  - `fnv1a64`: 64-bit FNV-1a, offset basis `14695981039346656037`, prime `1099511628211`.
   - `fmix64(x)`: `x ^= x>>33; x *= 0xff51afd7ed558ccd; x ^= x>>33; x *= 0xc4ceb9fe1a85ec53; x ^= x>>33`.
   - Filter covers every key in the table, including tombstoned keys.
 - **Index block**:
@@ -70,19 +71,19 @@ continues with the next WAL file (oldest-first by number).
   table = last block's `lastKey`.
 - **Footer** (exactly 48 bytes, six u64 LE): `bloomOff | bloomLen | indexOff | indexLen | entryCount | magic`.
   `bloomLen`/`indexLen` exclude the CRC (the CRC sits at `off+len`). `entryCount` counts all entries
-  incl. tombstones. `magic = 0x544E4F4349444143` (= `binary.LittleEndian.Uint64([]byte("CADICONT"))`,
-  so the last 8 file bytes are ASCII `CADICONT`).
+  incl. tombstones. `magic = 0x544E4F4349444143` (the ASCII bytes `CADICONT` read as a little-endian
+  u64, so the last 8 file bytes are ASCII `CADICONT`).
 - **Writer**: write to `NNNNNN.sst`, fsync the file before it is referenced by a MANIFEST.
 - **Reader**: open file, read footer, verify magic and size, read + CRC-check index and bloom into
-  memory, keep the file open, read data blocks with `ReadAt` into freshly allocated buffers and verify
-  CRC on every read. Any mismatch → error wrapping `ErrCorrupt`.
+  memory, keep the file open, read data blocks with `pread` and verify the CRC on every read. Any
+  mismatch → a corruption error (`lsm::Code::kCorrupt`).
 
 ## 5. MANIFEST (JSON)
 
 ```json
 {"version":1,"next_file_num":42,"tables":[{"num":40,"seq":40,"tier":0},{"num":37,"seq":31,"tier":1}]}
 ```
-- `version`: format version, always `1` (Open rejects others with `ErrCorrupt`).
+- `version`: format version, always `1` (Open rejects others as corrupt).
 - `next_file_num`: next unused file number at write time.
 - `tables`: every live table, sorted by `seq` descending. `num` = file number, `seq` = shadowing
   order (higher = newer), `tier` = size tier (0 = fresh flush).
@@ -91,8 +92,8 @@ continues with the next WAL file (oldest-first by number).
 
 ## 6. Recovery procedure (Open)
 
-1. `MkdirAll(dir)`; acquire `LOCK`; delete `MANIFEST.tmp` if present.
-2. Read `MANIFEST` (if present); open every listed table (missing/corrupt ⇒ return `ErrCorrupt`).
+1. Create `dir` (and parents) if needed; acquire `LOCK`; delete `MANIFEST.tmp` if present.
+2. Read `MANIFEST` (if present); open every listed table (missing/corrupt ⇒ Open fails as corrupt).
 3. List the directory: delete every `*.sst` not in the manifest (orphans from crashed
    flush/compaction); collect `*.log` numbers.
 4. `nextFileNum = max(manifest.next_file_num, highestFileNumberSeen + 1, 1)`.
@@ -101,5 +102,17 @@ continues with the next WAL file (oldest-first by number).
    commit MANIFEST (Flushes++).
 7. Delete all replayed WAL files. Create a fresh WAL with a new file number. Write the MANIFEST
    (always at least once during Open so a new DB has one).
-8. Start the writer, flusher, syncer (SyncInterval only) and compactor goroutines; nudge the compactor.
+8. Start the flusher, syncer (`interval` sync mode only) and compactor threads; nudge the compactor.
+
+## 7. Durability notes
+
+- `always`: every commit group's WAL bytes are fsynced before any write in the group is acknowledged.
+  The directory entry of each new WAL is fsynced when the WAL is created.
+- `interval`: a background thread fsyncs the active WAL every `sync_interval` when it has unsynced
+  bytes. When the memtable rotates, the retired WAL and the directory entry of the new WAL are handed
+  to that thread and fsynced right away, off the commit path.
+- `never`: no fsync on the write path or at rotation.
+- In every mode, `Close` fsyncs the active WAL, SSTables are fsynced before a MANIFEST references them,
+  and the MANIFEST is replaced atomically (section 5).
+- On macOS every fsync is `fcntl(F_FULLFSYNC)`, which also flushes the drive's write cache.
 

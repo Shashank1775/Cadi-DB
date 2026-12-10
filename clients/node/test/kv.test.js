@@ -1,7 +1,7 @@
 'use strict';
 
 // Key addressing, value conversion, and per-method behaviour of the KV API.
-// Runs against the local mock server; no Go server required.
+// Runs against the local mock server; no CadiCont server required.
 
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');

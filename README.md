@@ -1,15 +1,14 @@
 # CadiCont
 
 CadiCont is a little key-value database I built to sit behind my other projects. It's an
-LSM tree, the same basic design RocksDB, LevelDB and Bigtable use, written in Go with nothing but
-the standard library.
+LSM tree, the same basic design RocksDB, LevelDB and Bigtable use, written in C++20. Besides the
+standard library it only uses Boost (JSON parsing, HTTP message parsing, and the test framework).
 
 You can run it as a tiny HTTP server and talk to it from Node (or anything that speaks HTTP), or
-import the Go package and embed it straight into a Go app. One static binary, no dependencies, and
-it builds on pretty much any machine with `go build`.
+link the engine library straight into a C++ app. It builds with CMake on Linux and macOS.
 
 ```sh
-go run ./cmd/cadicont                      # listening on :7070, data in ./data
+make build && ./bin/cadicont               # listening on :7070, data in ./data
 curl -X PUT --data-binary 'hello' localhost:7070/v1/kv/greeting
 curl localhost:7070/v1/kv/greeting         # hello
 ```
@@ -20,18 +19,18 @@ Measured on my MacBook (Apple M3), 8 concurrent clients, 100-byte values:
 
 | | Throughput | p99 latency |
 |---|---|---|
-| Writes (embedded Go) | **~433k/s** | 38 µs |
-| Reads (embedded Go) | **~1.08M/s** | 52 µs |
-| Writes over HTTP | **~117k/s** | 236 µs |
-| Reads over HTTP | **~128k/s** | 276 µs |
+| Writes (embedded C++) | **~374k/s** | 54 µs |
+| Reads (embedded C++) | **~1.32M/s** | 37 µs |
+| Writes over HTTP | **~155k/s** | 167 µs |
+| Reads over HTTP | **~212k/s** | 48 µs |
 
-**Bloom filters make reads about 6x faster.** With data spread across 16 overlapping files on
+**Bloom filters make lookups much faster.** With data spread across 16 overlapping files on
 disk, looking up a key that doesn't exist goes from reading ~16 blocks to ~0.13 blocks, which is
-**6.0x faster**. Lookups for keys that do exist get **5.6x faster**. The filters' false-positive
-rate came out at 0.82%, right where the theory says it should be for 10 bits per key.
+**about 23x faster**. Lookups for keys that do exist get **about 7x faster**. The filters'
+false-positive rate came out at 0.82%, right where the theory says it should be for 10 bits per key.
 
 These numbers use `sync=interval` (fsync every 100 ms). With `sync=always`, every write waits for
-the disk, and on macOS that costs ~4-5 ms per fsync. It still reaches 42k writes/s with 256
+the disk, and on macOS that costs ~4-7 ms per fsync. It still reaches about 37k writes/s with 256
 concurrent writers, because they all share each fsync. Full results are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -53,9 +52,9 @@ concurrent writers, because they all share each fsync. Full results are in
 ```
 
 - **Writes** go into a write-ahead log first, so nothing acknowledged is lost if the process dies.
-  Then they land in an in-memory skiplist. A single writer goroutine batches all the writes that
-  are waiting into one log append and one fsync ("group commit"). That's why throughput goes up as
-  you add concurrent writers.
+  Then they land in an in-memory skiplist. The writer at the head of the queue batches all the
+  writes that are waiting into one log append and one fsync ("group commit"). That's why throughput
+  goes up as you add concurrent writers.
 - **Flushes.** When the memtable fills up, it's written out as an immutable sorted file (an
   SSTable): 4 KiB data blocks with checksums, a Bloom filter, an index and a footer.
 - **Reads** check memory first, then the files from newest to oldest. The first answer found wins,
@@ -72,16 +71,22 @@ If you want the byte-level details, the file formats are written up in
 
 ## Running it
 
-You need Go 1.22+ to build. That's it.
+You need a C++20 compiler (Clang 16+ or GCC 13+), CMake 3.20+ and Boost 1.83+ (`brew install
+boost cmake ninja` on macOS, `apt install g++ cmake ninja-build libboost-all-dev` on Debian/Ubuntu).
 
 ```sh
-make build                 # bin/cadicont and bin/cadibench
+make build                 # bin/cadicont and bin/cadibench (Release build in build/)
 ./bin/cadicont -data ./data -token my-secret
-
-make cross                 # binaries for linux/mac/windows (amd64 + arm64) in dist/
 ```
 
-Or with Docker. The image is built `FROM scratch`, so it's just the binary:
+Or call CMake yourself:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+Or with Docker. The image builds on `debian:trixie` and runs on `debian:trixie-slim`:
 
 ```sh
 docker compose up -d --build
@@ -181,49 +186,54 @@ A few things worth knowing:
 - **Limits.** Keys can be up to 16 KiB and values up to 64 MiB.
 - **Errors** come back as `{"error":"..."}` with a sensible status code (400, 401, 404, 413, 503).
 
-## Embedding it in Go
+## Embedding it in C++
 
-If your app is in Go, you can skip HTTP entirely. It's about 4x faster and there's no extra
-process to run.
+If your app is in C++, you can skip HTTP entirely. It's several times faster and there's no extra
+process to run. Link the `lsm` CMake target and include `lsm/db.h`:
 
-```go
-db, err := lsm.Open("./data", lsm.Options{SyncMode: lsm.SyncInterval})
-if err != nil {
-	log.Fatal(err)
+```cpp
+#include "lsm/db.h"
+
+lsm::Options opts;
+opts.sync_mode = lsm::SyncMode::kInterval;
+std::unique_ptr<lsm::DB> db;
+lsm::Status s = lsm::DB::Open("./data", opts, &db);
+if (!s.ok()) { /* s.ToString() says why */ }
+
+db->Put("user/1", R"({"name":"Ada"})");
+
+std::string v;
+s = db->Get("user/1", &v);
+if (s.Is(lsm::Code::kNotFound)) {
+  // not there
 }
-defer db.Close()
 
-db.Put([]byte("user/1"), []byte(`{"name":"Ada"}`))
+lsm::Batch b;
+b.Put("user/2", "...");
+b.Delete("user/1");
+db->Write(b);  // atomic
 
-v, err := db.Get([]byte("user/1"))
-if errors.Is(err, lsm.ErrNotFound) {
-	// not there
-}
+lsm::ScanOptions so;
+so.prefix = "user/";
+so.limit = 100;
+lsm::ScanResult page;
+db->Scan(so, &page);  // page.items, and page.next while page.has_next
 
-b := lsm.NewBatch()
-b.Put([]byte("user/2"), []byte("..."))
-b.Delete([]byte("user/1"))
-db.Write(b) // atomic
-
-items, next, err := db.Scan(lsm.ScanOptions{Prefix: []byte("user/"), Limit: 100})
+db->Close();
 ```
 
-Everything on `*lsm.DB` is safe to call from multiple goroutines. The module is named `cadicont`,
-so from another module point at a local checkout:
+Everything on `lsm::DB` is safe to call from multiple threads. To pull it into another CMake
+project, `add_subdirectory(/path/to/Cadi-DB)` with `-DCADICONT_TESTS=OFF` and link `lsm`.
 
-```sh
-go mod edit -require=cadicont@v0.0.0 -replace=cadicont=/path/to/Cadi-DB
-```
-
-Want HTTP inside your own Go server? Mount `server.New(db, server.Config{Token: "..."})`. It's a
-plain `http.Handler`.
+Want HTTP inside your own program? Link `cadiserver` and serve a `cadicont::Handler` over a
+`cadicont::HttpServer` (see `tools/cadicont/app.cpp`).
 
 ## Benchmarking it yourself
 
 ```sh
-make bench-quick                           # under a minute
-go run ./cmd/cadibench all                 # the full run behind the numbers above
-go run ./cmd/cadibench http -url http://localhost:7070   # against a running server
+make bench-quick                           # a few seconds
+./bin/cadibench all                        # the full run behind the numbers above
+./bin/cadibench http -url http://localhost:7070   # against a running server
 ```
 
 ## What it doesn't do (yet)
@@ -237,7 +247,7 @@ It's a single-node database, and there are things I deliberately left out:
 - **No transactions across requests.** Batches are atomic, but there are no snapshots or
   compare-and-swap.
 - **No TLS, one shared token.** Put it behind Caddy or nginx if it's exposed to the internet.
-- **No directory lock on Windows.** Don't open the same data directory twice there.
+- **No Windows support.** It's POSIX only (Linux and macOS).
 
 Things I'd like to add: a gRPC API with streaming scans, a block cache, leveled compaction, TTLs,
 and Prometheus metrics.
@@ -245,16 +255,18 @@ and Prometheus metrics.
 ## Project layout
 
 ```
-lsm/            the storage engine (WAL, memtable, SSTables, Bloom filters, compaction)
-server/         HTTP handlers
-cmd/cadicont/   the server binary
-cmd/cadibench/  benchmark tool
-clients/node/   Node.js client
-docs/           on-disk format
+lsm/              the storage engine (WAL, memtable, SSTables, Bloom filters, compaction)
+server/           HTTP handler and socket server
+tools/cadicont/   the server binary
+tools/cadibench/  benchmark tool
+tools/common/     flag parsing and a small HTTP client for the tools
+tests/            Boost.Test suites
+clients/node/     Node.js client
+docs/             on-disk format
 ```
 
 ```sh
-make test        # Go tests
-make race        # Go tests with the race detector
+make test        # all C++ tests (ctest)
+make asan        # the same tests in a Debug build with AddressSanitizer + UBSan
 make node-test   # Node client tests
 ```
