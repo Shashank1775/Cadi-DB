@@ -61,6 +61,33 @@ add_library(cadiserver STATIC
 target_include_directories(cadiserver PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(cadiserver PUBLIC lsm Boost::json Boost::headers)
 
+# Command-line tools.
+add_library(cadicont_app STATIC
+  tools/cadicont/app.cpp
+  tools/common/flags.cpp
+  tools/common/http_client.cpp
+)
+target_include_directories(cadicont_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(cadicont_app PRIVATE CADICONT_VERSION="${CADICONT_VERSION}")
+target_link_libraries(cadicont_app PUBLIC cadiserver)
+
+add_executable(cadicont tools/cadicont/main.cpp)
+target_link_libraries(cadicont PRIVATE cadicont_app)
+
+add_library(cadibench_lib STATIC
+  tools/cadibench/bloom.cpp
+  tools/cadibench/cli.cpp
+  tools/cadibench/common.cpp
+  tools/cadibench/engine.cpp
+  tools/cadibench/http.cpp
+  tools/cadibench/report.cpp
+)
+target_include_directories(cadibench_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(cadibench_lib PUBLIC cadicont_app)
+
+add_executable(cadibench tools/cadibench/main.cpp)
+target_link_libraries(cadibench PRIVATE cadibench_lib)
+
 if(CADICONT_TESTS)
   find_package(Boost 1.83 CONFIG REQUIRED COMPONENTS unit_test_framework)
   enable_testing()
@@ -89,4 +116,13 @@ if(CADICONT_TESTS)
   )
   target_link_libraries(server_test PRIVATE cadiserver Boost::unit_test_framework)
   add_test(NAME server_test COMMAND server_test)
+
+  add_executable(tools_test
+    tests/tools_main_test.cpp
+    tests/cadicont_test.cpp
+    tests/cadibench_test.cpp
+  )
+  target_include_directories(tools_test PRIVATE tests)
+  target_link_libraries(tools_test PRIVATE cadibench_lib Boost::unit_test_framework)
+  add_test(NAME tools_test COMMAND tools_test)
 endif()

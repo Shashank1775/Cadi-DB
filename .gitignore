@@ -1,11 +1,16 @@
 # Build output
+/build/
+/build-*/
+/cmake-build-*/
 /bin/
 /dist/
 /cadicont
 /cadibench
+*.o
+*.a
 *.exe
-*.test
 *.out
+compile_commands.json
 
 # Database data directories
 /data/
@@ -21,8 +26,6 @@ cadibench-*/
 /bench.json
 /bench-quick.json
 /bench-*.json
-*.prof
-*.pprof
 
 # Node
 node_modules/

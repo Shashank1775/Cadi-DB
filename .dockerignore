@@ -1,7 +1,10 @@
+build/
+build-*/
+cmake-build-*/
 bin/
 dist/
 data/
 **/node_modules
-*.test
 bench*.json
+.git
 .DS_Store

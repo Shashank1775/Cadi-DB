@@ -1,38 +1,37 @@
 VERSION ?= 0.1.0
-LDFLAGS = -s -w -X main.version=$(VERSION)
+BUILD_DIR ?= build
+ASAN_DIR ?= build-asan
+CMAKE ?= cmake
+GENERATOR ?= $(shell command -v ninja >/dev/null 2>&1 && echo Ninja || echo "Unix Makefiles")
 
 .DEFAULT_GOAL := build
-.PHONY: build test race vet bench bench-quick run cross docker compose-up compose-down node-test clean
+.PHONY: build configure test asan bench bench-quick run docker compose-up compose-down node-test clean
 
-build:
-	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/cadicont ./cmd/cadicont
-	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/cadibench ./cmd/cadibench
+configure:
+	$(CMAKE) -S . -B $(BUILD_DIR) -G "$(GENERATOR)" -DCMAKE_BUILD_TYPE=Release -DCADICONT_VERSION=$(VERSION)
 
-test:
-	go test ./...
+build: configure
+	$(CMAKE) --build $(BUILD_DIR)
+	mkdir -p bin
+	cp $(BUILD_DIR)/cadicont $(BUILD_DIR)/cadibench bin/
 
-race:
-	go test -race ./...
+test: build
+	cd $(BUILD_DIR) && ctest --output-on-failure
 
-vet:
-	go vet ./...
-	test -z "$$(gofmt -l .)"
+# Debug build of every test with AddressSanitizer and UndefinedBehaviorSanitizer.
+asan:
+	$(CMAKE) -S . -B $(ASAN_DIR) -G "$(GENERATOR)" -DCMAKE_BUILD_TYPE=Debug -DCADICONT_SANITIZE=ON
+	$(CMAKE) --build $(ASAN_DIR)
+	cd $(ASAN_DIR) && UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ctest --output-on-failure
 
-bench:
-	go run ./cmd/cadibench all -json bench.json
+bench: build
+	./bin/cadibench all -json bench.json
 
-bench-quick:
-	go run ./cmd/cadibench all -quick -json bench-quick.json
+bench-quick: build
+	./bin/cadibench all -quick -json bench-quick.json
 
-run:
-	go run ./cmd/cadicont -data ./data
-
-cross:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/cadicont-linux-amd64 ./cmd/cadicont
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/cadicont-linux-arm64 ./cmd/cadicont
-	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/cadicont-darwin-amd64 ./cmd/cadicont
-	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/cadicont-darwin-arm64 ./cmd/cadicont
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/cadicont-windows-amd64.exe ./cmd/cadicont
+run: build
+	./bin/cadicont -data ./data
 
 docker:
 	docker build --build-arg VERSION=$(VERSION) -t cadicont:$(VERSION) -t cadicont:latest .
@@ -47,4 +46,4 @@ node-test:
 	cd clients/node && npm test
 
 clean:
-	rm -rf bin dist
+	rm -rf bin $(BUILD_DIR) $(ASAN_DIR)
