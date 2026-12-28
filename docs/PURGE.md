@@ -84,7 +84,7 @@ operation, in four ways: unsynced changes are lost, only file names survive, wri
 or everything survives. Each time it opens what is left with the real engine, searches the raw bytes
 of every file for the key and its values, and checks that all other keys are intact.
 
-The [live demo](https://shashank1775.github.io/Cadi-DB/) runs the same crash simulator in the browser.
+The [live demo](https://cadi-db.vercel.app) runs the same crash simulator in the browser.
 
 ## What it does not cover
 
