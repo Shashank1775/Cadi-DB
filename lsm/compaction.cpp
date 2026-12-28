@@ -34,12 +34,21 @@ void DB::Impl::FlushPending() {
         return;
       }
       {
+        // The marks of this memtable become pending purges in the same MANIFEST write
+        // that adds its table; the log that holds them is deleted only afterwards.
+        PurgeEdit pe;
+        for (const std::string& key : m->PurgeKeys()) pe.add.push_back({key, t->seq});
         std::lock_guard ml(manifest_mu_);
-        s = InstallVersion({t}, {});
+        s = InstallVersion({t}, {}, pe);
       }
       if (!s.ok()) {
-        t->obsolete.store(true);
-        if (!s.Is(Code::kClosed)) SetBgErr(s.WithContext("lsm: flush"));
+        // After a failed MANIFEST write the new table may still be listed on disk, so it
+        // stays there; recovery deletes it if it is an orphan.
+        if (s.Is(Code::kClosed)) {
+          t->obsolete.store(true);
+        } else {
+          SetBgErr(s.WithContext("lsm: flush"));
+        }
         return;
       }
       CounterSet::Add(ctr_.Local().flushes);
@@ -262,10 +271,17 @@ Status DB::Impl::CompactTables(const std::vector<TablePtr>& inputs, int out_tier
   }
 
   {
+    // The mark of a pending purge moves with the table that held it to the merged output.
+    PurgeEdit pe;
+    pe.move_to = max_seq;
     std::lock_guard ml(manifest_mu_);
-    s = InstallVersion(add, inputs);
+    s = InstallVersion(add, inputs, pe);
   }
-  if (!s.ok()) return s.Is(Code::kClosed) ? Status::Aborted() : s;
+  if (!s.ok()) {
+    if (s.Is(Code::kClosed)) return Status::Aborted();
+    cleanup.armed = false;  // the MANIFEST on disk may list the outputs; recovery decides
+    return s;
+  }
   cleanup.armed = false;
   CounterSet& c = ctr_.Local();
   CounterSet::Add(c.compactions);

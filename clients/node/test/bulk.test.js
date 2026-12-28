@@ -1,6 +1,6 @@
 'use strict';
 // Tests for the bulk and admin surface of the cadicont client: mget, mgetBuffer, batch,
-// scan, scanAll, stats, health, flush, compact, setBloom. Runs against the mock HTTP server.
+// scan, scanAll, stats, health, flush, compact, purge, setBloom. Runs against the mock HTTP server.
 
 const { test, describe, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -297,13 +297,14 @@ describe('stats', () => {
       flushes: 16,
       compactions: 17,
       compaction_bytes_written: 18,
+      purges: 24,
       table_probes: 19,
       bloom_checks: 20,
       bloom_negatives: 21,
       bloom_false_positives: 22,
       table_block_reads: 23,
     };
-    assert.equal(Object.keys(stats).length, 28);
+    assert.equal(Object.keys(stats).length, 29);
     mock.reply(200, stats);
     const res = await client.stats();
     assert.deepEqual(res, stats);
@@ -411,5 +412,63 @@ describe('timeouts', () => {
     assert.equal(res, undefined);
     assert.ok(captured.url.endsWith('/v1/admin/flush'));
     assert.equal(captured.init.signal, undefined);
+  });
+});
+
+describe('purge', () => {
+  const receipt = {
+    keys: 2,
+    versions_removed: 3,
+    tables_checked: 4,
+    tables_ruled_out: 3,
+    rewritten: [{ old_num: 5, new_num: null, tier: 0, old_bytes: 100, new_bytes: 0 }],
+    files_removed: ['000005.sst'],
+    bytes_read: 100,
+    bytes_written: 0,
+    live_bytes: 900,
+    elapsed_micros: 42,
+  };
+
+  test('an array of keys is POSTed as JSON and the receipt is returned as is', async () => {
+    mock.reply(200, receipt);
+    const res = await client.purge(['user/1', 'user/2']);
+    assert.deepEqual(res, receipt);
+    const r = mock.last();
+    assert.equal(r.method, 'POST');
+    assert.equal(r.url, '/v1/purge');
+    assert.equal(r.headers['content-type'], 'application/json');
+    assert.deepEqual(r.json(), { keys: ['user/1', 'user/2'], encoding: 'utf8' });
+  });
+
+  test('a single key is sent as a one element array', async () => {
+    mock.reply(200, receipt);
+    await client.purge('user/1');
+    assert.deepEqual(mock.last().json().keys, ['user/1']);
+  });
+
+  test('rejects non-string keys without sending a request', async () => {
+    await assert.rejects(async () => client.purge([1]), TypeError);
+    await assert.rejects(async () => client.purge(undefined), TypeError);
+    assert.equal(mock.requests.length, 0);
+  });
+
+  test('sends the bearer token', async () => {
+    const authed = new CadiClient({ baseUrl: mock.url, token: 'tok' });
+    mock.reply(200, receipt);
+    await authed.purge('k');
+    assert.equal(mock.last().headers['authorization'], 'Bearer tok');
+  });
+
+  test('server errors reject with CadiError', async () => {
+    mock.reply(400, { error: 'invalid parameter: keys' });
+    await assert.rejects(async () => client.purge([]), cadiError(400, 'invalid parameter: keys'));
+    mock.reply(503, { error: 'database closed' });
+    await assert.rejects(async () => client.purge('a'), cadiError(503, 'database closed'));
+  });
+
+  test('uses the admin timeout, not the short default', async () => {
+    const quick = new CadiClient({ baseUrl: mock.url, timeoutMs: 50 });
+    mock.reply(200, receipt, { delayMs: 200 });
+    assert.deepEqual(await quick.purge('a'), receipt);
   });
 });

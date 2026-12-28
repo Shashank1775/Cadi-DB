@@ -312,6 +312,37 @@ std::shared_ptr<Table> Table::Synthetic(uint64_t num, uint64_t seq, int tier) {
 Table::~Table() {
   if (fd_ >= 0) ::close(fd_);
   if (obsolete.load() && !path.empty()) (void)RemoveFile(path);
+  if (retired) retired->Unlinked(num);
+}
+
+void RetiredTables::Add(uint64_t num, uint64_t seq) {
+  std::lock_guard l(mu_);
+  seq_by_num_[num] = seq;
+}
+
+void RetiredTables::Unlinked(uint64_t num) {
+  {
+    std::lock_guard l(mu_);
+    seq_by_num_.erase(num);
+  }
+  cv_.notify_all();
+}
+
+bool RetiredTables::WaitDrained(uint64_t max_seq, const std::atomic<bool>& stop) {
+  std::unique_lock l(mu_);
+  auto drained = [&] {
+    for (const auto& [num, seq] : seq_by_num_) {
+      if (seq <= max_seq) return false;
+    }
+    return true;
+  };
+  cv_.wait(l, [&] { return drained() || stop.load(); });
+  return drained();
+}
+
+void RetiredTables::Wake() {
+  { std::lock_guard l(mu_); }
+  cv_.notify_all();
 }
 
 Status Table::ReadBlock(const BlockHandle& h, std::string* buf) const {
@@ -344,7 +375,9 @@ Status Table::Get(std::string_view key, uint64_t h, bool use_bloom, CounterSet* 
   const char* end = p + block.size();
   DecodedEntry e;
   while (p < end) {
-    if (!DecodeEntry(&p, end, &e)) return Corrupt(path, "malformed entry in data block");
+    if (!DecodeEntry(&p, end, &e) || e.kind == kKindPurge) {
+      return Corrupt(path, "malformed entry in data block");
+    }
     int cmp = e.key.compare(key);
     if (cmp == 0) {
       *found = true;
@@ -382,7 +415,7 @@ class TableIterator final : public InternalIterator {
       end_ = pos_ + block_.size();
     }
     DecodedEntry e;
-    if (!DecodeEntry(&pos_, end_, &e)) {
+    if (!DecodeEntry(&pos_, end_, &e) || e.kind == kKindPurge) {
       Fail(Status::Corrupt(t_->path + ": malformed entry in data block"));
       return;
     }

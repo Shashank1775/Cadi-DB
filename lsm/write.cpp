@@ -192,9 +192,12 @@ Status DB::Impl::WriteGroup(const std::vector<Writer*>& group, MemTable* mem) {
     CounterSet::Add(c.wal_bytes, total);
     if (s.ok()) s = wal_->Flush();
     if (s.ok()) {
-      if (opts_.sync_mode == SyncMode::kAlways) {
+      bool force = false;
+      for (Writer* x : group) force = force || x->force_sync;
+      if (opts_.sync_mode == SyncMode::kAlways || force) {
         s = wal_->Sync();
         CounterSet::Add(c.wal_syncs);
+        if (s.ok() && opts_.sync_mode != SyncMode::kAlways) wal_dirty_ = false;
       } else {
         wal_dirty_ = true;
       }

@@ -64,6 +64,7 @@ The default export is also available: `import CadiClient from 'cadicont';`
 | `batch(ops)` | Applies `{ op: 'put', key, value }` and `{ op: 'delete', key }` operations atomically. Resolves `{ applied }`, the number of operations. If any `put` value is a `Buffer` or `Uint8Array`, the whole batch is sent base64-encoded. Otherwise values are converted as in `put`. Delete operations ignore any `value`. |
 | `scan(options)` | Returns one page as `{ items, next }`. Options: `prefix`, `start` (inclusive), `end` (exclusive), `limit` (server default 100, maximum 10000), `keysOnly`. `items` holds `{ key, value }` (only `key` when `keysOnly`). `next` is the key to pass as `start` for the next page, or `null` when there are no more pages. |
 | `scanAll(options)` | Async iterator over every matching item. It requests pages of `limit` items (default 1000) and follows `next` automatically. |
+| `purge(keyOrKeys)` | Deletes one key or an array of keys and removes every copy of them, and of every value they ever had, from the server's files. It resolves only after the old files are deleted. The result is the purge receipt with the server's field names (`keys`, `versions_removed`, `tables_checked`, `tables_ruled_out`, `rewritten`, `files_removed`, `bytes_read`, `bytes_written`, `live_bytes`, `elapsed_micros`). The receipt never contains the keys. At most 10000 keys per call. Uses the same long timeout as `flush()`. |
 | `stats()` | Returns the engine statistics object (`puts`, `gets`, `tables`, `bloom_enabled`, and so on). |
 | `health()` | Returns `{ status, version }`. |
 | `flush()` | Flushes the memtable to disk. Resolves `undefined`. Uses a timeout of at least 300 seconds, unless `timeoutMs` is `0`. |
@@ -87,6 +88,15 @@ for await (const item of client.scanAll({ prefix: 'user/', limit: 500 })) {
   console.log(item.key, item.value);
 }
 ```
+
+Purging keys for good, for example to answer an erasure request:
+
+```js
+const receipt = await client.purge(['user/1', 'user/1/sessions']);
+console.log(receipt.versions_removed, receipt.files_removed);
+```
+
+`delete` only hides a key from reads. `purge` rewrites the files that hold it. See `docs/PURGE.md` for what it covers.
 
 To list only keys, pass `keysOnly: true`. Items then have no `value`.
 

@@ -14,6 +14,7 @@
 #include "lsm/counters.h"
 #include "lsm/db.h"
 #include "lsm/file.h"
+#include "lsm/manifest.h"
 #include "lsm/memtable.h"
 #include "lsm/sstable.h"
 #include "lsm/wal.h"
@@ -37,6 +38,15 @@ Options SanitizeOptions(Options o);
 // smallest input seq. Returns false when no tier qualifies.
 bool CompactPick(const Version& v, int fanout, std::vector<TablePtr>* inputs, int* out_tier,
                  bool* drop_tombstones);
+
+// PurgeEdit changes the list of pending purges in the same MANIFEST write as a table edit.
+struct PurgeEdit {
+  std::vector<ManifestPurge> add;    // new purges; a key already pending keeps its higher seq
+  std::vector<ManifestPurge> clear;  // purges that were carried out (matched by key and seq)
+  // When nonzero, a pending purge whose seq is that of a removed table moves to this seq.
+  // Compaction uses it: the merged output takes the place of the table that held the mark.
+  uint64_t move_to = 0;
+};
 
 // SuperVersion is what a reader needs: the active memtable, the immutable memtables
 // (oldest first) and the current table version. It is rebuilt whenever one of them
@@ -73,6 +83,7 @@ struct Writer {
   enum State : int { kWaiting = 0, kDone = 1, kLeader = 2 };
   const Batch* batch = nullptr;
   bool rotate = false;
+  bool force_sync = false;  // fsync the WAL before acknowledging, whatever the SyncMode
   std::atomic<int> state{kWaiting};
   Status status;
   std::binary_semaphore sem{0};
@@ -80,7 +91,10 @@ struct Writer {
 
 // Lock order (always acquire in this order, never the reverse):
 //
-//   compact_mu_ -> manifest_mu_ -> mu_ -> sv_mu_
+//   purge_mu_ -> compact_mu_ -> manifest_mu_ -> mu_ -> sv_mu_
+//
+// purge_mu_ serializes Purge calls and is never held by anything else. Purge does not hold
+// compact_mu_ while it submits its mark or flushes: a stalled writer needs the compactor.
 //
 // wal_mu_ is taken by the commit leader, the syncer and Close, never while holding mu_.
 //
@@ -109,11 +123,37 @@ class DB::Impl {
   bool BloomEnabled() const { return bloom_enabled_.load(); }
   Stats GetStats() const;
   Status Close();
+  // PinSnapshot holds the current tables, memtables and logs of a reader (for tests).
+  std::shared_ptr<const void> PinSnapshot() const { return GetSuperVersion(); }
   bool closed() const { return closed_flag_.load(); }
 
  private:
+  friend struct DBTestPeer;
+
   // Recovery (docs/FORMAT.md section 6). Runs before any thread starts.
   Status Recover();
+
+  // Purge (lsm/purge.cpp). RewritePending carries out every pending purge by rewriting the
+  // tables that hold the keys. The caller holds compact_mu_, or is Recover.
+  struct RewriteResult {
+    std::vector<ManifestPurge> handled;  // the purges that were carried out and cleared
+    uint64_t point = 0;                  // highest seq among them
+    std::vector<PurgedTable> rewritten;
+    std::vector<std::string> old_files;  // names of the replaced tables
+    int64_t versions_removed = 0;
+    int64_t tables_checked = 0;
+    int64_t tables_ruled_out = 0;
+    int64_t bytes_read = 0;
+    int64_t bytes_written = 0;
+    int64_t live_bytes = 0;
+  };
+  Status RewritePending(RewriteResult* r);
+  // CheckPurged looks at the disk once more: the replaced tables and the given logs must
+  // be gone, and no live table may still hold a purged key. It never puts a key in its error.
+  Status CheckPurged(const RewriteResult& r, const std::vector<std::string>& logs);
+  static std::string FileBaseName(const std::string& path) {
+    return path.substr(path.rfind('/') + 1);
+  }
 
   // Write path.
   Status Submit(Writer* w);
@@ -143,7 +183,11 @@ class DB::Impl {
   // InstallVersion applies a table-set edit; the caller holds manifest_mu_. New list =
   // current - remove + add. It writes the MANIFEST, marks removed tables obsolete and
   // swaps the current version. Returns kClosed (changing nothing) after Close.
-  Status InstallVersion(const std::vector<TablePtr>& add, const std::vector<TablePtr>& remove);
+  // pe edits the pending purges in the same MANIFEST write. If the MANIFEST write fails
+  // after its rename, the file on disk may already list the new tables, so callers must
+  // leave them on disk unless the status is kClosed (recovery removes orphans).
+  Status InstallVersion(const std::vector<TablePtr>& add, const std::vector<TablePtr>& remove,
+                        const PurgeEdit& pe = {});
 
   void InstallSuperVersionLocked();  // mu_ held
   std::shared_ptr<const SuperVersion> GetSuperVersion() const;
@@ -176,7 +220,10 @@ class DB::Impl {
   mutable std::mutex sv_mu_;
   std::shared_ptr<const SuperVersion> sv_;
 
+  std::mutex purge_mu_;
   std::mutex manifest_mu_;
+  std::vector<ManifestPurge> purges_;  // pending purges; guarded by manifest_mu_
+  std::shared_ptr<RetiredTables> retired_ = std::make_shared<RetiredTables>();
   std::mutex compact_mu_;
   std::atomic<uint64_t> next_file_num_{1};
 

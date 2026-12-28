@@ -51,6 +51,11 @@ void Batch::Delete(std::string_view key) {
   deletes_++;
 }
 
+void Batch::PurgeMark(std::string_view key) {
+  AppendEntry(&data_, kKindPurge, key, {});
+  ops_++;
+}
+
 void Batch::Reset() {
   data_.clear();
   ops_ = puts_ = deletes_ = 0;

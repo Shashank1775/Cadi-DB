@@ -26,6 +26,7 @@ struct Config {
 // Internal limits.
 inline constexpr int64_t kDefaultMaxBodyBytes = 16 << 20;
 inline constexpr size_t kMaxMGetKeys = 10000;   // POST /v1/mget: more keys => 400 invalid parameter: keys
+inline constexpr size_t kMaxPurgeKeys = 10000;  // POST /v1/purge: more keys => 400 invalid parameter: keys
 inline constexpr size_t kMaxBatchOps = 100000;  // POST /v1/batch: more ops => 400 invalid parameter: ops
 inline constexpr int kDefaultScanLimit = 100;   // GET /v1/scan: limit absent
 inline constexpr int kMaxScanLimit = 10000;     // GET /v1/scan: limit clamped to this
@@ -77,6 +78,7 @@ class Handler {
   Response Stats() const;
   Response Flush() const;
   Response Compact() const;
+  Response Purge(const Request& req) const;
   Response Bloom(const Request& req) const;
 
   Store* store_;
@@ -94,5 +96,7 @@ Response ErrorResponse(int status, const std::string& msg);
 Response StatusResponse(const lsm::Status& s);
 // StatsJson encodes lsm::Stats with the field names and order of the API.
 std::string StatsJson(const lsm::Stats& s);
+// ReceiptJson encodes a PurgeReceipt (snake_case; new_num is null when no table was written).
+std::string ReceiptJson(const lsm::PurgeReceipt& r);
 
 }  // namespace cadicont

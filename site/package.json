@@ -10,15 +10,17 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:wasm": "bash ../wasm/build.sh",
+    "e2e": "npm run build && playwright test",
+    "deploy": "npm run build:wasm && npm run build && npx vercel@latest deploy --prod"
   },
   "dependencies": {
-    "@fontsource-variable/archivo": "^6.0.1",
-    "@fontsource-variable/martian-mono": "^6.0.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",

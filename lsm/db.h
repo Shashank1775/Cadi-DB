@@ -118,6 +118,8 @@ struct ScanResult {
   std::string next;
 };
 
+class DB;
+
 // Batch is an ordered list of puts and deletes applied atomically by DB::Write.
 // Not safe for concurrent use. Within one batch, a later op on the same key wins.
 class Batch {
@@ -137,6 +139,11 @@ class Batch {
   int Deletes() const { return deletes_; }
 
  private:
+  friend class DB;  // DB::Impl::Purge appends purge marks, which users cannot create
+  friend struct DBTestPeer;
+
+  void PurgeMark(std::string_view key);
+
   std::string data_;
   int ops_ = 0;
   int puts_ = 0;
@@ -280,6 +287,8 @@ class DB {
   class Impl;
 
  private:
+  friend struct DBTestPeer;  // tests reach Impl through it
+
   explicit DB(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };

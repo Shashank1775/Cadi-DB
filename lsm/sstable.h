@@ -3,8 +3,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -78,6 +81,25 @@ class TableWriter {
 // EncodeIndex encodes an index block (without its CRC).
 std::string EncodeIndex(std::string_view smallest, const std::vector<BlockHandle>& handles);
 
+// RetiredTables tracks tables that were removed from the live version but whose file is
+// still open somewhere (a reader holds them). Purge waits on it, because an unlinked file
+// that is still open keeps its bytes.
+class RetiredTables {
+ public:
+  void Add(uint64_t num, uint64_t seq);
+  void Unlinked(uint64_t num);  // called by ~Table after the file is gone
+
+  // WaitDrained blocks until no retired table with seq <= max_seq is left, or stop is set
+  // (call Wake after setting it). Returns true if drained.
+  bool WaitDrained(uint64_t max_seq, const std::atomic<bool>& stop);
+  void Wake();
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::map<uint64_t, uint64_t> seq_by_num_;  // file number -> seq
+};
+
 // Table is an open SSTable. It keeps its file open until destroyed; if it was marked
 // obsolete, the destructor also deletes the file. Tables are shared through
 // shared_ptr: every version that lists a table holds a reference.
@@ -118,6 +140,7 @@ class Table {
   std::string bloom;  // whole bloom block (bitArray|k) without CRC; empty if none
   bool has_bloom = false;
   std::atomic<bool> obsolete{false};  // delete the file when the last reference goes
+  std::shared_ptr<RetiredTables> retired;  // told when the file of an obsolete table is gone
 
  private:
   Table() = default;

@@ -85,6 +85,10 @@ class TestStore : public cadicont::Store {
     if (auto e = Injected()) return *e;
     return db->Compact();
   }
+  lsm::Status Purge(const std::vector<std::string>& keys, lsm::PurgeReceipt* r) override {
+    if (auto e = Injected()) return *e;
+    return db->Purge(keys, r);
+  }
   void SetBloomEnabled(bool on) override { db->SetBloomEnabled(on); }
   bool BloomEnabled() const override { return db->BloomEnabled(); }
   lsm::Stats GetStats() const override { return db->GetStats(); }

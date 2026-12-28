@@ -3,6 +3,7 @@
 
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "lsm/db.h"
 
@@ -18,6 +19,7 @@ class Store {
   virtual lsm::Status Scan(const lsm::ScanOptions& opts, lsm::ScanResult* out) = 0;
   virtual lsm::Status Flush() = 0;
   virtual lsm::Status Compact() = 0;
+  virtual lsm::Status Purge(const std::vector<std::string>& keys, lsm::PurgeReceipt* receipt) = 0;
   virtual void SetBloomEnabled(bool enabled) = 0;
   virtual bool BloomEnabled() const = 0;
   virtual lsm::Stats GetStats() const = 0;
@@ -36,6 +38,9 @@ class DBStore : public Store {
   }
   lsm::Status Flush() override { return db_->Flush(); }
   lsm::Status Compact() override { return db_->Compact(); }
+  lsm::Status Purge(const std::vector<std::string>& keys, lsm::PurgeReceipt* receipt) override {
+    return db_->Purge(keys, receipt);
+  }
   void SetBloomEnabled(bool enabled) override { db_->SetBloomEnabled(enabled); }
   bool BloomEnabled() const override { return db_->BloomEnabled(); }
   lsm::Stats GetStats() const override { return db_->GetStats(); }

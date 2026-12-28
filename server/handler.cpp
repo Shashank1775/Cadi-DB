@@ -28,13 +28,14 @@ constexpr char kPrefixInvalidBase64[] = "invalid base64: ";
 constexpr char kPrefixInvalidParam[] = "invalid parameter: ";
 constexpr char kPrefixInternal[] = "internal error: ";
 
-enum class Route { kNone, kHealth, kKV, kMGet, kBatch, kScan, kStats, kFlush, kCompact, kBloom };
+enum class Route { kNone, kHealth, kKV, kMGet, kBatch, kScan, kStats, kFlush, kCompact, kBloom, kPurge };
 
 Route PathRoute(const std::string& path) {
   if (path == "/health") return Route::kHealth;
   if (path == "/v1/kv" || path.rfind("/v1/kv/", 0) == 0) return Route::kKV;
   if (path == "/v1/mget") return Route::kMGet;
   if (path == "/v1/batch") return Route::kBatch;
+  if (path == "/v1/purge") return Route::kPurge;
   if (path == "/v1/scan") return Route::kScan;
   if (path == "/v1/stats") return Route::kStats;
   if (path == "/v1/admin/flush") return Route::kFlush;
@@ -54,6 +55,7 @@ bool MethodAllowed(Route r, const std::string& m) {
       return m == "GET" || m == "HEAD" || m == "PUT" || m == "DELETE";
     case Route::kMGet:
     case Route::kBatch:
+    case Route::kPurge:
     case Route::kFlush:
     case Route::kCompact:
     case Route::kBloom:
@@ -283,11 +285,46 @@ std::string StatsJson(const lsm::Stats& s) {
   w.Key("flushes").Uint(s.flushes);
   w.Key("compactions").Uint(s.compactions);
   w.Key("compaction_bytes_written").Uint(s.compaction_bytes_written);
+  w.Key("purges").Uint(s.purges);
   w.Key("table_probes").Uint(s.table_probes);
   w.Key("bloom_checks").Uint(s.bloom_checks);
   w.Key("bloom_negatives").Uint(s.bloom_negatives);
   w.Key("bloom_false_positives").Uint(s.bloom_false_positives);
   w.Key("table_block_reads").Uint(s.table_block_reads);
+  w.EndObject();
+  return w.Take();
+}
+
+std::string ReceiptJson(const lsm::PurgeReceipt& r) {
+  JsonWriter w;
+  w.BeginObject();
+  w.Key("keys").Int(r.keys);
+  w.Key("versions_removed").Int(r.versions_removed);
+  w.Key("tables_checked").Int(r.tables_checked);
+  w.Key("tables_ruled_out").Int(r.tables_ruled_out);
+  w.Key("rewritten").BeginArray();
+  for (const lsm::PurgedTable& t : r.rewritten) {
+    w.BeginObject();
+    w.Key("old_num").Uint(t.old_num);
+    w.Key("new_num");
+    if (t.new_num == 0) {
+      w.Null();
+    } else {
+      w.Uint(t.new_num);
+    }
+    w.Key("tier").Int(t.tier);
+    w.Key("old_bytes").Int(t.old_bytes);
+    w.Key("new_bytes").Int(t.new_bytes);
+    w.EndObject();
+  }
+  w.EndArray();
+  w.Key("files_removed").BeginArray();
+  for (const std::string& f : r.files_removed) w.String(f);
+  w.EndArray();
+  w.Key("bytes_read").Int(r.bytes_read);
+  w.Key("bytes_written").Int(r.bytes_written);
+  w.Key("live_bytes").Int(r.live_bytes);
+  w.Key("elapsed_micros").Int(r.elapsed.count());
   w.EndObject();
   return w.Take();
 }
@@ -320,7 +357,7 @@ bool Handler::Authorized(const std::string& method, const std::string& path,
 bool Handler::ReadsBody(const std::string& method, const std::string& path) const {
   Route r = PathRoute(path);
   return (r == Route::kKV && method == "PUT") ||
-         ((r == Route::kMGet || r == Route::kBatch) && method == "POST");
+         ((r == Route::kMGet || r == Route::kBatch || r == Route::kPurge) && method == "POST");
 }
 
 Response Handler::Serve(const Request& req) const {
@@ -368,6 +405,8 @@ Response Handler::Dispatch(const Request& req) const {
       return MGet(req);
     case Route::kBatch:
       return Batch(req);
+    case Route::kPurge:
+      return Purge(req);
     case Route::kScan:
       return Scan(req);
     case Route::kStats:
@@ -594,6 +633,49 @@ Response Handler::Flush() const {
 Response Handler::Compact() const {
   lsm::Status s = store_->Compact();
   return s.ok() ? OkResponse() : StatusResponse(s);
+}
+
+Response Handler::Purge(const Request& req) const {
+  json::object o;
+  Response err_resp;
+  if (!ParseBody(req, "purgeRequest", &o, &err_resp)) return err_resp;
+
+  std::optional<std::string> type_err;
+  std::string enc_name;
+  StringField(o, "encoding", "purgeRequest.encoding", &enc_name, &type_err);
+  bool have_keys = false;
+  std::vector<std::string> raw_keys;
+  if (const json::value* kv = FindField(o, "keys"); kv != nullptr && !kv->is_null()) {
+    if (!kv->is_array()) {
+      if (!type_err) type_err = TypeError(*kv, "purgeRequest.keys", "[]string");
+    } else {
+      have_keys = true;
+      for (const json::value& e : kv->as_array()) {
+        if (e.is_string()) {
+          raw_keys.push_back(JsonString(e));
+        } else {
+          if (!e.is_null() && !type_err) type_err = TypeError(e, "purgeRequest.keys", "string");
+          raw_keys.emplace_back();
+        }
+      }
+    }
+  }
+  if (type_err) return ErrorResponse(400, *type_err);
+
+  Encoding enc;
+  if (!ParseEncoding(enc_name, &enc)) return ErrorResponse(400, kMsgInvalidEncoding);
+  if (!have_keys || raw_keys.size() > kMaxPurgeKeys) return InvalidParam("keys");
+
+  // Decode and validate every key before touching the store: a purge is all or nothing.
+  std::vector<std::string> keys(raw_keys.size());
+  for (size_t i = 0; i < raw_keys.size(); i++) {
+    if (!Decode(enc, raw_keys[i], &keys[i], &err_resp)) return err_resp;
+  }
+
+  lsm::PurgeReceipt receipt;
+  lsm::Status s = store_->Purge(keys, &receipt);
+  if (!s.ok()) return StatusResponse(s);
+  return JsonResponse(200, ReceiptJson(receipt));
 }
 
 Response Handler::Bloom(const Request& req) const {

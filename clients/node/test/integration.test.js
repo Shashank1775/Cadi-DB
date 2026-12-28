@@ -176,3 +176,12 @@ test("put with an empty key rejects with CadiError status 400", { skip }, async 
     return true;
   });
 });
+
+test('purge removes a key and returns a receipt', { skip }, async () => {
+  const key = k('purge');
+  await client.put(key, 'secret');
+  const r = await client.purge(key);
+  assert.equal(r.keys, 1);
+  assert.ok(Array.isArray(r.rewritten) && Array.isArray(r.files_removed));
+  assert.equal(await client.get(key), null);
+});
