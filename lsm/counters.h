@@ -13,6 +13,7 @@ struct alignas(64) CounterSet {
   std::atomic<uint64_t> flushes{0}, compactions{0}, compaction_bytes_written{0};
   std::atomic<uint64_t> table_probes{0}, bloom_checks{0}, bloom_negatives{0};
   std::atomic<uint64_t> bloom_false_positives{0}, table_block_reads{0};
+  std::atomic<uint64_t> purges{0};
 
   static void Add(std::atomic<uint64_t>& c, uint64_t n = 1) {
     c.fetch_add(n, std::memory_order_relaxed);

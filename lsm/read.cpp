@@ -104,10 +104,19 @@ Status DB::Impl::Scan(const ScanOptions& opts, ScanResult* out) {
   for (auto it = sv->imm.rbegin(); it != sv->imm.rend(); ++it) {
     children.push_back((*it)->NewIterator(start));
   }
-  for (const TablePtr& t : sv->current->tables) {
-    bool overlaps = (end.empty() || t->smallest.compare(end) < 0) &&
-                    (start.empty() || t->largest.compare(start) >= 0);
-    if (overlaps) children.push_back(t->NewIterator(start));
+  // Tables are sorted by seq, then key, so the tables of one run are adjacent and in key
+  // order. A run is one merge child; its tables are opened only when the scan reaches them.
+  const std::vector<TablePtr>& tables = sv->current->tables;
+  for (size_t i = 0; i < tables.size();) {
+    std::vector<TablePtr> run;
+    const uint64_t seq = tables[i]->seq;
+    for (; i < tables.size() && tables[i]->seq == seq; i++) {
+      const TablePtr& t = tables[i];
+      bool overlaps = (end.empty() || t->smallest.compare(end) < 0) &&
+                      (start.empty() || t->largest.compare(start) >= 0);
+      if (overlaps) run.push_back(t);
+    }
+    if (!run.empty()) children.push_back(NewRunIterator(std::move(run), start));
   }
   std::unique_ptr<InternalIterator> it = NewMergeIterator(std::move(children));
 

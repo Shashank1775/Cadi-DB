@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 #include "lsm/bloom.h"
 #include "lsm/coding.h"
@@ -444,11 +445,102 @@ std::vector<int64_t> Version::TierCounts() const {
   return counts;
 }
 
+std::vector<int64_t> Version::RunCounts() const {
+  std::vector<int64_t> counts;
+  std::vector<uint64_t> last_seq;  // per tier: seq of the last table counted
+  for (const TablePtr& t : tables) {
+    size_t tier = static_cast<size_t>(t->tier);
+    if (tier >= counts.size()) {
+      counts.resize(tier + 1, 0);
+      last_seq.resize(tier + 1, 0);
+    }
+    // Tables are sorted by seq, so the tables of one run are adjacent within a tier.
+    if (counts[tier] == 0 || last_seq[tier] != t->seq) {
+      counts[tier]++;
+      last_seq[tier] = t->seq;
+    }
+  }
+  return counts;
+}
+
+namespace {
+
+// RunIterator concatenates the tables of one run. Only the table being read is open.
+class RunIterator final : public InternalIterator {
+ public:
+  RunIterator(std::vector<TablePtr> tables, std::string_view start)
+      : tables_(std::move(tables)) {
+    while (next_ < tables_.size() && !start.empty() && tables_[next_]->largest.compare(start) < 0) {
+      next_++;
+    }
+    Open(start);
+  }
+
+  bool Valid() const override { return cur_ != nullptr && cur_->Valid(); }
+  std::string_view key() const override { return cur_->key(); }
+  std::string_view value() const override { return cur_->value(); }
+  uint8_t kind() const override { return cur_->kind(); }
+
+  void Next() override {
+    if (!Valid()) return;
+    cur_->Next();
+    if (!cur_->Valid()) Open({});
+  }
+
+  Status status() const override { return err_; }
+
+  Status Close() override {
+    if (cur_ != nullptr) {
+      Status s = cur_->Close();
+      if (err_.ok()) err_ = s;
+      cur_.reset();
+    }
+    next_ = tables_.size();
+    return err_;
+  }
+
+ private:
+  // Open moves to the next table that has an entry, starting at next_. It stops at the
+  // end of the run or at the first error.
+  void Open(std::string_view start) {
+    while (err_.ok()) {
+      if (cur_ != nullptr) {
+        Status s = cur_->Close();
+        if (!s.ok() && err_.ok()) err_ = s;
+        cur_.reset();
+        if (!err_.ok()) return;
+      }
+      if (next_ >= tables_.size()) return;
+      cur_ = tables_[next_++]->NewIterator(start);
+      if (cur_->Valid()) return;
+      if (Status s = cur_->status(); !s.ok()) {
+        err_ = s;
+        return;
+      }
+      start = {};
+    }
+  }
+
+  std::vector<TablePtr> tables_;
+  size_t next_ = 0;
+  std::unique_ptr<InternalIterator> cur_;
+  Status err_;
+};
+
+}  // namespace
+
+std::unique_ptr<InternalIterator> NewRunIterator(std::vector<TablePtr> tables,
+                                                 std::string_view start) {
+  return std::make_unique<RunIterator>(std::move(tables), start);
+}
+
 VersionPtr MakeVersion(std::vector<TablePtr> tables) {
   auto v = std::make_shared<Version>();
   v->tables = std::move(tables);
-  std::stable_sort(v->tables.begin(), v->tables.end(),
-                   [](const TablePtr& a, const TablePtr& b) { return a->seq > b->seq; });
+  std::stable_sort(v->tables.begin(), v->tables.end(), [](const TablePtr& a, const TablePtr& b) {
+    if (a->seq != b->seq) return a->seq > b->seq;
+    return a->smallest < b->smallest;
+  });
   return v;
 }
 

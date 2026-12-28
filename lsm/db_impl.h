@@ -31,9 +31,10 @@ inline constexpr int64_t kCompactionCheckEvery = 1000;  // compaction checks for
 Options SanitizeOptions(Options o);
 
 // CompactPick chooses the inputs for one size-tiered compaction of v: the lowest tier
-// holding at least fanout tables, merged into tier t+1. Inputs are in seq descending
-// order. Tombstones may be dropped only when no table in v is older than the smallest
-// input seq. Returns false when no tier qualifies.
+// holding at least fanout runs (distinct seqs; one run may be several tables), merged
+// into tier t+1. Inputs are all tables of that tier in seq descending order, and in key
+// order within a run. Tombstones may be dropped only when no table in v is older than the
+// smallest input seq. Returns false when no tier qualifies.
 bool CompactPick(const Version& v, int fanout, std::vector<TablePtr>* inputs, int* out_tier,
                  bool* drop_tombstones);
 
@@ -82,6 +83,13 @@ struct Writer {
 //   compact_mu_ -> manifest_mu_ -> mu_ -> sv_mu_
 //
 // wal_mu_ is taken by the commit leader, the syncer and Close, never while holding mu_.
+//
+// sync_work_mu_ is taken before wal_mu_ (and never while holding mu_). The syncer and
+// SyncPending hold it for a whole round of fsyncs on duplicate descriptors, so once
+// SyncPending returns, no duplicate of a WAL that was retired before the call is open.
+//
+// flush_mu_ makes FlushPending single-flusher in inline mode. It is taken first, before
+// manifest_mu_, and no other lock is held while waiting for it.
 class DB::Impl {
  public:
   Impl(std::string dir, Options opts);
@@ -96,6 +104,7 @@ class DB::Impl {
   Status Scan(const ScanOptions& opts, ScanResult* out);
   Status Flush();
   Status Compact();
+  Status Purge(const std::vector<std::string>& keys, PurgeReceipt* receipt);
   void SetBloomEnabled(bool on) { bloom_enabled_.store(on); }
   bool BloomEnabled() const { return bloom_enabled_.load(); }
   Stats GetStats() const;
@@ -108,6 +117,8 @@ class DB::Impl {
 
   // Write path.
   Status Submit(Writer* w);
+  // SubmitWrite is Submit plus, in inline mode, the flush and compactions the write queued.
+  Status SubmitWrite(Writer* w);
   Status MakeRoomForWrite(std::unique_lock<std::mutex>& l, bool force);
   Status Rotate(std::unique_lock<std::mutex>& l);
   Status WriteGroup(const std::vector<Writer*>& group, MemTable* mem);
@@ -117,11 +128,16 @@ class DB::Impl {
   // Background work.
   void FlusherLoop();
   void FlushPending();
+  // Inline mode (Options::inline_background): the calling thread does what the flusher
+  // and compactor threads would do. No locks may be held.
+  void RunBackgroundInline();
+  bool ImmPending() const;
   void CompactorLoop();
   Status RunAutoCompactions();
   Status CompactTables(const std::vector<TablePtr>& inputs, int out_tier, bool drop_tombstones);
   void SyncerLoop();
   Status SyncPending();  // fsyncs the work queued by rotations
+  Status SyncPendingLocked();  // SyncPending with sync_work_mu_ held
   Status WriteMemTableToTable(const MemTable& mem, TablePtr* out);
 
   // InstallVersion applies a table-set edit; the caller holds manifest_mu_. New list =
@@ -164,6 +180,8 @@ class DB::Impl {
   std::mutex compact_mu_;
   std::atomic<uint64_t> next_file_num_{1};
 
+  std::mutex flush_mu_;      // inline mode only: one FlushPending at a time
+  std::mutex sync_work_mu_;  // one round of syncer work at a time
   std::mutex wal_mu_;
   std::unique_ptr<WalWriter> wal_;
   bool wal_dirty_ = false;

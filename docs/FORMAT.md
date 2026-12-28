@@ -86,7 +86,11 @@ continues with the next WAL file (oldest-first by number).
 - `version`: format version, always `1` (Open rejects others as corrupt).
 - `next_file_num`: next unused file number at write time.
 - `tables`: every live table, sorted by `seq` descending. `num` = file number, `seq` = shadowing
-  order (higher = newer), `tier` = size tier (0 = fresh flush).
+  order (higher = newer), `tier` = size tier (0 = fresh flush). Several tables may share a `seq`
+  and `tier`: compaction splits its output into tables of about `max_table_bytes`, and together
+  they are one sorted *run*. The tables of a run have disjoint key ranges, so at most one of them
+  can hold a given key, and any table of a newer `seq` shadows all of them. Within one `seq` the
+  list is ordered by smallest key. Tier 0 tables come from single flushes and are never split.
 - Atomic write: write `MANIFEST.tmp` → `fsync` → close → `rename` to `MANIFEST` → `fsync` the directory.
 - Missing `MANIFEST` = empty table set (new database).
 

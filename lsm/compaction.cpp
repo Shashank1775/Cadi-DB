@@ -16,6 +16,9 @@ void DB::Impl::FlusherLoop() {
 // same memtable while it is being flushed. The table is installed before the memtable
 // leaves imm_, so readers always find the data.
 void DB::Impl::FlushPending() {
+  // In inline mode any thread may get here; with a flusher thread there is only one.
+  std::unique_lock<std::mutex> single(flush_mu_, std::defer_lock);
+  if (opts_.inline_background) single.lock();
   for (;;) {
     std::shared_ptr<MemTable> m;
     {
@@ -44,6 +47,14 @@ void DB::Impl::FlushPending() {
           std::to_string(t->num) + ": " + std::to_string(m->Count()) + " entries, " +
           std::to_string(t->size) + " bytes");
     }
+    // The table is installed, so readers are served either way. Delete the log before the
+    // memtable leaves imm_: Flush() returns once imm_flushed_ moves, and by then the log
+    // must be gone.
+    Status s = RemoveFile(WalFileName(dir_, m->wal_num));
+    if (!s.ok()) {
+      SetBgErr(s);
+      return;
+    }
     {
       std::lock_guard l(mu_);
       imm_.erase(imm_.begin());
@@ -51,11 +62,6 @@ void DB::Impl::FlushPending() {
       InstallSuperVersionLocked();
     }
     bg_cv_.notify_all();
-    Status s = RemoveFile(WalFileName(dir_, m->wal_num));
-    if (!s.ok()) {
-      SetBgErr(s);
-      return;
-    }
     compact_signal_.Notify();
     if (closed_flag_.load()) return;
   }
@@ -135,7 +141,7 @@ bool CompactPick(const Version& v, int fanout, std::vector<TablePtr>* inputs, in
   inputs->clear();
   *out_tier = 0;
   *drop_tombstones = false;
-  std::vector<int64_t> counts = v.TierCounts();
+  std::vector<int64_t> counts = v.RunCounts();
   int tier = -1;
   for (size_t t = 0; t < counts.size(); t++) {
     if (counts[t] >= fanout) {
@@ -162,54 +168,49 @@ bool CompactPick(const Version& v, int fanout, std::vector<TablePtr>* inputs, in
   return true;
 }
 
-// CompactTables merges inputs into one table at out_tier and installs the result. The
-// caller holds compact_mu_ (and, through its version, a reference on every input). The
-// output seq is the largest input seq, so shadowing order is preserved.
+// CompactTables merges inputs into a sorted run at out_tier and installs it. The run is
+// split into tables of about opts_.max_table_bytes; all of them get the largest input seq,
+// so shadowing order is preserved and the tables of one run never overlap. The caller
+// holds compact_mu_ (and, through its version, a reference on every input).
 Status DB::Impl::CompactTables(const std::vector<TablePtr>& inputs, int out_tier,
                                bool drop_tombstones) {
   std::vector<TablePtr> sorted = inputs;
-  std::stable_sort(sorted.begin(), sorted.end(),
-                   [](const TablePtr& a, const TablePtr& b) { return a->seq > b->seq; });
+  std::stable_sort(sorted.begin(), sorted.end(), [](const TablePtr& a, const TablePtr& b) {
+    if (a->seq != b->seq) return a->seq > b->seq;
+    return a->smallest < b->smallest;
+  });
+  // One merge child per run, newest run first.
   std::vector<std::unique_ptr<InternalIterator>> children;
   uint64_t max_seq = 0;
-  for (const TablePtr& t : sorted) {
-    children.push_back(t->NewIterator({}));
-    max_seq = std::max(max_seq, t->seq);
+  for (size_t i = 0; i < sorted.size();) {
+    size_t j = i;
+    while (j < sorted.size() && sorted[j]->seq == sorted[i]->seq) j++;
+    children.push_back(NewRunIterator({sorted.begin() + i, sorted.begin() + j}, {}));
+    max_seq = std::max(max_seq, sorted[i]->seq);
+    i = j;
   }
   std::unique_ptr<InternalIterator> it = NewMergeIterator(std::move(children));
 
-  uint64_t num = AllocFileNum();
-  std::string path = SstFileName(dir_, num);
-  std::unique_ptr<TableWriter> w;
-  Status s = TableWriter::Create(path, opts_.block_size, opts_.bloom_bits_per_key, &w);
-  if (!s.ok()) return s;
-
-  int64_t scanned = 0;
-  for (; it->Valid(); it->Next()) {
-    scanned++;
-    if (scanned % kCompactionCheckEvery == 0 && closed_flag_.load()) {
-      w->Abort();
-      return Status::Aborted();
-    }
-    if (drop_tombstones && it->kind() == kKindDelete) continue;
-    s = w->Add(it->kind(), it->key(), it->value());
-    if (!s.ok()) {
-      w->Abort();
-      return s;
-    }
-  }
-  s = it->status();
-  if (!s.ok()) {
-    w->Abort();
-    return s;
-  }
-
+  // Outputs finished so far. Dropping them removes their files, so every error path
+  // below cleans up by returning.
   std::vector<TablePtr> add;
+  struct Cleanup {
+    std::vector<TablePtr>* tables;
+    bool armed = true;
+    ~Cleanup() {
+      if (armed) {
+        for (const TablePtr& t : *tables) t->obsolete.store(true);
+      }
+    }
+  } cleanup{&add};
+
+  std::unique_ptr<TableWriter> w;
+  uint64_t num = 0;
+  std::string path;
   int64_t size = 0;
-  if (w->EntryCount() == 0) {
-    w->Abort();
-  } else {
-    s = w->Finish(&size);
+  auto finish = [&]() -> Status {
+    int64_t n = 0;
+    Status s = w->Finish(&n);
     if (!s.ok()) return s;
     TablePtr t;
     s = Table::Open(path, num, &t);
@@ -220,22 +221,58 @@ Status DB::Impl::CompactTables(const std::vector<TablePtr>& inputs, int out_tier
     t->seq = max_seq;
     t->tier = out_tier;
     add.push_back(std::move(t));
+    size += n;
+    w.reset();
+    return Status::OK();
+  };
+
+  int64_t scanned = 0;
+  Status s;
+  for (; it->Valid(); it->Next()) {
+    scanned++;
+    if (scanned % kCompactionCheckEvery == 0 && closed_flag_.load()) {
+      if (w) w->Abort();
+      return Status::Aborted();
+    }
+    if (drop_tombstones && it->kind() == kKindDelete) continue;
+    if (w && w->CurrentSize() >= opts_.max_table_bytes) {
+      s = finish();
+      if (!s.ok()) return s;
+    }
+    if (!w) {
+      num = AllocFileNum();
+      path = SstFileName(dir_, num);
+      s = TableWriter::Create(path, opts_.block_size, opts_.bloom_bits_per_key, &w);
+      if (!s.ok()) return s;
+    }
+    s = w->Add(it->kind(), it->key(), it->value());
+    if (!s.ok()) {
+      w->Abort();
+      return s;
+    }
+  }
+  s = it->status();
+  if (!s.ok()) {
+    if (w) w->Abort();
+    return s;
+  }
+  if (w) {
+    s = finish();
+    if (!s.ok()) return s;
   }
 
   {
     std::lock_guard ml(manifest_mu_);
     s = InstallVersion(add, inputs);
   }
-  if (!s.ok()) {
-    for (const TablePtr& t : add) t->obsolete.store(true);
-    return s.Is(Code::kClosed) ? Status::Aborted() : s;
-  }
+  if (!s.ok()) return s.Is(Code::kClosed) ? Status::Aborted() : s;
+  cleanup.armed = false;
   CounterSet& c = ctr_.Local();
   CounterSet::Add(c.compactions);
   CounterSet::Add(c.compaction_bytes_written, static_cast<uint64_t>(size));
-  Log("lsm: compacted " + std::to_string(inputs.size()) + " tables into tier " +
-      std::to_string(out_tier) + " (" + std::to_string(scanned) + " input entries scanned, " +
-      std::to_string(size) + " bytes)");
+  Log("lsm: compacted " + std::to_string(inputs.size()) + " tables into " +
+      std::to_string(add.size()) + " in tier " + std::to_string(out_tier) + " (" +
+      std::to_string(scanned) + " input entries scanned, " + std::to_string(size) + " bytes)");
   return Status::OK();
 }
 
@@ -251,7 +288,9 @@ Status DB::Impl::Compact() {
     v = current_;
   }
   if (!v || v->tables.empty()) return Status::OK();
-  int out_tier = 0;
+  // At least tier 1: the output may be several tables, and only flushes make tier 0
+  // tables, so l0_stop_writes never counts a run.
+  int out_tier = 1;
   for (const TablePtr& t : v->tables) out_tier = std::max(out_tier, t->tier);
   s = CompactTables(v->tables, out_tier, true);
   if (s.Is(Code::kAborted)) return Status::Closed();

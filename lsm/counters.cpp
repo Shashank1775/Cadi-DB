@@ -31,6 +31,7 @@ void Counters::Sum(CounterSet* out) const {
     add(out->bloom_negatives, s.bloom_negatives);
     add(out->bloom_false_positives, s.bloom_false_positives);
     add(out->table_block_reads, s.table_block_reads);
+    add(out->purges, s.purges);
   }
 }
 

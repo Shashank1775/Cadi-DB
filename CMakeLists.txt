@@ -42,6 +42,7 @@ add_library(lsm STATIC
   lsm/iterator.cpp
   lsm/manifest.cpp
   lsm/memtable.cpp
+  lsm/purge.cpp
   lsm/read.cpp
   lsm/sstable.cpp
   lsm/status.cpp
@@ -50,6 +51,12 @@ add_library(lsm STATIC
 )
 target_include_directories(lsm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lsm PUBLIC Threads::Threads PRIVATE Boost::json)
+
+# Crash simulator: models which bytes survive a power cut. Used by the tests and the
+# WebAssembly demo.
+add_library(cadisim STATIC sim/sim_disk.cpp)
+target_include_directories(cadisim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(cadisim PUBLIC lsm)
 
 # HTTP server.
 add_library(cadiserver STATIC
@@ -100,12 +107,21 @@ if(CADICONT_TESTS)
     tests/lsm_iterator_test.cpp
     tests/lsm_manifest_test.cpp
     tests/lsm_memtable_test.cpp
+    tests/lsm_purge_test.cpp
     tests/lsm_scan_test.cpp
     tests/lsm_sstable_test.cpp
     tests/lsm_wal_test.cpp
   )
   target_link_libraries(lsm_test PRIVATE lsm Boost::unit_test_framework)
   add_test(NAME lsm_test COMMAND lsm_test)
+
+  add_executable(sim_test
+    tests/sim_main_test.cpp
+    tests/sim_disk_test.cpp
+    tests/sim_crash_test.cpp
+  )
+  target_link_libraries(sim_test PRIVATE cadisim Boost::unit_test_framework)
+  add_test(NAME sim_test COMMAND sim_test)
 
   add_executable(server_test
     tests/server_main_test.cpp

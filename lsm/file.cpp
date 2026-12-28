@@ -6,12 +6,24 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
 
 namespace lsm {
+
+namespace {
+
+std::atomic<FileObserver*> g_observer{nullptr};
+
+// Observer is the one check every I/O call pays when nobody is watching.
+inline FileObserver* Observer() { return g_observer.load(std::memory_order_acquire); }
+
+}  // namespace
+
+void SetFileObserver(FileObserver* o) { g_observer.store(o, std::memory_order_release); }
 
 std::string JoinPath(const std::string& dir, std::string_view name) {
   std::string p = dir;
@@ -64,6 +76,9 @@ Status SyncDir(const std::string& dir) {
   if (fd < 0) return Status::FromErrno("open " + dir, errno);
   Status s = SyncFd(fd, dir);
   close(fd);
+  if (s.ok()) {
+    if (FileObserver* o = Observer()) o->OnSyncDir(dir);
+  }
   return s;
 }
 
@@ -102,7 +117,9 @@ Status ListDir(const std::string& dir, std::vector<std::string>* names) {
 }
 
 Status RemoveFile(const std::string& path) {
-  if (unlink(path.c_str()) != 0 && errno != ENOENT) {
+  if (unlink(path.c_str()) == 0) {
+    if (FileObserver* o = Observer()) o->OnRemove(path);
+  } else if (errno != ENOENT) {
     return Status::FromErrno("remove " + path, errno);
   }
   return Status::OK();
@@ -112,6 +129,7 @@ Status RenameFile(const std::string& from, const std::string& to) {
   if (rename(from.c_str(), to.c_str()) != 0) {
     return Status::FromErrno("rename " + from, errno);
   }
+  if (FileObserver* o = Observer()) o->OnRename(from, to);
   return Status::OK();
 }
 
@@ -165,6 +183,7 @@ Status WritableFile::Create(const std::string& path, size_t buffer_size,
                             std::unique_ptr<WritableFile>* out) {
   int fd = open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);
   if (fd < 0) return Status::FromErrno("open " + path, errno);
+  if (FileObserver* o = Observer()) o->OnCreate(path);
   out->reset(new WritableFile(path, fd, buffer_size));
   return Status::OK();
 }
@@ -175,6 +194,9 @@ Status WritableFile::WriteRaw(const char* p, size_t n) {
     if (w < 0) {
       if (errno == EINTR) continue;
       return Status::FromErrno("write " + path_, errno);
+    }
+    if (FileObserver* o = Observer()) {
+      o->OnAppend(path_, std::string_view(p, static_cast<size_t>(w)));
     }
     p += w;
     n -= static_cast<size_t>(w);
@@ -207,7 +229,11 @@ Status WritableFile::Flush() {
 
 Status WritableFile::Sync() {
   if (fd_ < 0) return Status::IOError("sync " + path_ + ": file closed");
-  return SyncFd(fd_, path_);
+  Status s = SyncFd(fd_, path_);
+  if (s.ok()) {
+    if (FileObserver* o = Observer()) o->OnSync(path_);
+  }
+  return s;
 }
 
 Status WritableFile::Close() {
