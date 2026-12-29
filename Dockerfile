@@ -5,7 +5,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCADICONT_VERSION=${VERSION} -DCADICONT_TESTS=OFF \
+RUN cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCADICONT_VERSION=${VERSION} -DCADICONT_TESTS=OFF -DBoost_USE_STATIC_LIBS=ON \
  && cmake --build /build --target cadicont \
  && strip /build/cadicont \
  && mkdir -p /out/data && cp /build/cadicont /out/cadicont
