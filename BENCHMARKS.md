@@ -1,4 +1,4 @@
-# CadiCont benchmarks
+# Cadi DB benchmarks
 
 All numbers come from `tools/cadibench`, built in Release mode (`-O2`). The raw JSON reports
 (`-json`) are in [`benchmarks/`](benchmarks/), next to this file.
@@ -8,11 +8,11 @@ All numbers come from `tools/cadibench`, built in Release mode (`-O2`). The raw 
 | Item | Value |
 |---|---|
 | Machine | Apple M3 (Mac15,12; 8 cores: 4 performance + 4 efficiency), 16 GiB RAM, internal SSD (APFS) |
-| OS | macOS 14.5 (Darwin 23.5.0), darwin/arm64 |
+| OS | macOS 27.3.1 (Darwin 27.3.0), darwin/arm64 |
 | Compiler | Apple clang 16.0.0, C++20, `-O2 -DNDEBUG` |
-| Date | 2026-12-09 |
+| Date | 2026-12-28 |
 | Data dir | a fresh directory under `$TMPDIR` on the internal APFS volume, deleted after each run |
-| Workload defaults | `n=200000`, `c=8` threads, 100-byte random values, keys `key%016d`, seed 1 |
+| Workload defaults | `n=200000`, `c=8` threads, 100-byte random values, keys `key%016d`, seed 1 (`purge` differs, see below) |
 
 **fsync on macOS.** The engine syncs with `fcntl(F_FULLFSYNC)` on macOS, not plain `fsync(2)`.
 `F_FULLFSYNC` makes the drive flush its own write cache to stable media, which is the only way to get
@@ -33,28 +33,47 @@ median of five back-to-back runs (by engine write throughput), which is the run 
 
 | Metric | Result |
 |---|---|
-| Engine writes (embedded `Put`, 8 threads) | **373,985 ops/s**, p99 **54.2 µs** |
-| Engine reads (embedded `Get`, 8 threads) | **1,322,309 ops/s**, p99 **37.2 µs** |
-| HTTP writes (`PUT /v1/kv/{key}`, in-process server, keep-alive) | **155,343 ops/s**, p99 **167.4 µs** |
-| HTTP reads (`GET /v1/kv/{key}`) | **212,094 ops/s**, p99 **48.1 µs** |
-| Bloom speedup, negative lookups (key absent, 16 overlapping tables) | **22.9x** (104,877 to 2,402,152 ops/s) |
-| Bloom speedup, positive lookups (key present in 1 of 16 tables) | **7.3x** (193,914 to 1,418,550 ops/s) |
+| Engine writes (embedded `Put`, 8 threads) | **303,435 ops/s**, p99 **61.2 µs** |
+| Engine reads (embedded `Get`, 8 threads) | **1,298,765 ops/s**, p99 **27.8 µs** |
+| HTTP writes (`PUT /v1/kv/{key}`, in-process server, keep-alive) | **96,803 ops/s**, p99 **156.3 µs** |
+| HTTP reads (`GET /v1/kv/{key}`) | **110,672 ops/s**, p99 **113.7 µs** |
+| Bloom speedup, negative lookups (key absent, 16 overlapping tables) | **22.2x** (90,443 to 2,006,874 ops/s) |
+| Bloom speedup, positive lookups (key present in 1 of 16 tables) | **8.1x** (169,173 to 1,374,329 ops/s) |
 | Bloom false-positive rate (10 bits/key, k=7) | **0.82%** (13,041 of 1,599,544 checks; the theoretical rate is about 0.82%) |
-| Durable writes (`sync=always`, F_FULLFSYNC) | 1,791 ops/s at c=8, 10,613 at c=64, **36,595 at c=256** (group commit) |
+| Durable writes (`sync=always`, F_FULLFSYNC) | 1,917 ops/s at c=8, 11,863 at c=64, **40,153 at c=256** (group commit) |
+| Removing one key for good from 1 GiB | Purge: **62 ms**, 32 MiB written. Delete + Compact: 1,783 ms, 1,007 MiB written |
 
 Spread over the five runs:
 
 | Metric | Min | Max |
 |---|---|---|
-| Engine writes | 352,203 | 375,645 |
-| Engine reads | 1,301,022 | 1,328,383 |
-| HTTP writes | 151,082 | 155,343 |
-| HTTP reads | 201,132 | 212,094 |
-| Bloom speedup, negative | 21.96x | 26.03x |
-| Bloom speedup, positive | 6.98x | 7.32x |
+| Engine writes | 302,222 | 305,883 |
+| Engine reads | 1,282,340 | 1,300,580 |
+| HTTP writes | 95,270 | 97,407 |
+| HTTP reads | 107,902 | 115,333 |
+| Bloom speedup, negative | 21.67x | 22.58x |
+| Bloom speedup, positive | 7.87x | 8.12x |
 
-The negative "bloom on" number varies the most because each of those lookups takes well under a
-microsecond, so scheduling noise dominates.
+### Compared with the version before Purge
+
+The numbers this file showed before (measured on macOS 14.5) were higher, for example 373,985
+engine writes/s and 155,343 HTTP writes/s. To see whether the code or the machine changed, I built
+the last commit before Purge (`9781524`) and ran it on the same day, alternating with the new one,
+five runs each. Median run of each
+([`all-sync-interval-9781524.json`](benchmarks/all-sync-interval-9781524.json) is the old one):
+
+| Metric | Old code, today | New code, today | Old code, five-run range |
+|---|---|---|---|
+| Engine writes/s | 303,925 | 303,435 | 298,049 to 311,036 |
+| Engine reads/s | 1,259,910 | 1,298,765 | 1,259,910 to 1,289,370 |
+| HTTP writes/s | 95,327 | 96,803 | 95,327 to 97,010 |
+| HTTP reads/s | 111,861 | 110,672 | 107,496 to 114,863 |
+| Bloom speedup, negative | 22.66x | 22.19x | 21.49x to 22.97x |
+| Bloom speedup, positive | 8.08x | 8.12x | 7.82x to 8.26x |
+
+The two versions perform the same here. The drop from the earlier figures comes from the machine's
+environment, not from the engine. The OS is the change I know of, but I have not tracked down the
+cause.
 
 ## 1. Full run: `cadibench all` (sync=interval)
 
@@ -72,12 +91,13 @@ Raw JSON: [`benchmarks/all-sync-interval.json`](benchmarks/all-sync-interval.jso
 
 | phase | ops | seconds | ops/s | p50 µs | p95 µs | p99 µs | max µs | errors |
 |---|---|---|---|---|---|---|---|---|
-| write | 200000 | 0.535 | 373985 | 15.4 | 35.1 | 54.2 | 3331.1 | 0 |
-| read | 200000 | 0.151 | 1322309 | 3.3 | 20.9 | 37.2 | 304.8 | 0 |
+| write | 200000 | 0.659 | 303435 | 20.2 | 43.3 | 61.2 | 3053.8 | 0 |
+| read | 200000 | 0.154 | 1298765 | 4.8 | 14.5 | 27.8 | 139.2 | 0 |
 
 Writes are bounded by the group-commit handoff, not by the WAL or the memtable: with one thread the
-same workload with `-sync never` does about 480k Puts/s with a p50 of 1.4 µs, and adding threads
-mostly adds queueing.
+same workload with `-sync never` does about 412k Puts/s with a p50 of 1.9 µs
+([`engine-sync-never-c1.json`](benchmarks/engine-sync-never-c1.json)), and adding threads mostly
+adds queueing.
 Each group costs one `write(2)` for the WAL plus waking the waiting threads, and on macOS every
 wakeup is a kernel call. Reads take no lock on the memtable path and scale with cores.
 
@@ -88,8 +108,8 @@ keep-alive connection, all in one process.
 
 | phase | ops | seconds | ops/s | p50 µs | p95 µs | p99 µs | max µs | errors |
 |---|---|---|---|---|---|---|---|---|
-| write | 50000 | 0.322 | 155343 | 41.1 | 100.7 | 167.4 | 3295.7 | 0 |
-| read | 50000 | 0.236 | 212094 | 37.4 | 43.5 | 48.1 | 69.7 | 0 |
+| write | 50000 | 0.517 | 96803 | 76.8 | 118.7 | 156.3 | 3247.6 | 0 |
+| read | 50000 | 0.452 | 110672 | 71.9 | 98.1 | 113.7 | 263.7 | 0 |
 
 ### bloom (keys=200000, tables=16, lookups=100000)
 
@@ -100,15 +120,15 @@ table's range, so only the bloom filter can skip a table.
 
 | lookup | bloom | ops/s | p50 µs | p99 µs | block reads/lookup | bloom checks | bloom negatives | false positives | errors |
 |---|---|---|---|---|---|---|---|---|---|
-| negative | off | 104877 | 71.9 | 125.0 | 15.995 | 0 | 0 | 0 | 0 |
-| negative | on | 2402152 | 0.6 | 35.6 | 0.130 | 1599544 | 1586503 | 13041 | 0 |
-| positive | off | 193914 | 37.5 | 97.1 | 8.511 | 0 | 0 | 0 | 0 |
-| positive | on | 1418550 | 3.3 | 33.9 | 1.062 | 851054 | 744898 | 6156 | 0 |
+| negative | off | 90443 | 85.2 | 147.3 | 15.995 | 0 | 0 | 0 | 0 |
+| negative | on | 2006874 | 0.9 | 30.9 | 0.130 | 1599544 | 1586503 | 13041 | 0 |
+| positive | off | 169173 | 43.5 | 108.9 | 8.511 | 0 | 0 | 0 | 0 |
+| positive | on | 1374329 | 4.5 | 26.5 | 1.062 | 851054 | 744898 | 6156 | 0 |
 
 | lookup | speedup (on vs off) |
 |---|---|
-| negative | 22.90x |
-| positive | 7.32x |
+| negative | 22.19x |
+| positive | 8.12x |
 
 How to read this table:
 
@@ -127,7 +147,7 @@ How to read this table:
 
 ## 2. Sync-mode variants
 
-CadiCont has three WAL sync modes (`always`, `interval`, `never`). The server binary defaults to
+Cadi DB has three WAL sync modes (`always`, `interval`, `never`). The server binary defaults to
 `always`, while cadibench defaults to `interval`, so the engine and http workloads were also run
 with the other two modes.
 
@@ -142,23 +162,23 @@ build/cadibench http   -sync never  -json benchmarks/http-sync-never.json
 
 | sync | phase | ops/s | p50 µs | p95 µs | p99 µs | max µs | errors |
 |---|---|---|---|---|---|---|---|
-| always | write | 1791 | 4714.6 | 6531.5 | 7731.3 | 23341.8 | 0 |
-| always | read | 1206960 | 3.7 | 21.0 | 41.9 | 2476.5 | 0 |
-| interval | write | 373985 | 15.4 | 35.1 | 54.2 | 3331.1 | 0 |
-| interval | read | 1322309 | 3.3 | 20.9 | 37.2 | 304.8 | 0 |
-| never | write | 422137 | 15.2 | 34.0 | 50.4 | 3171.2 | 0 |
-| never | read | 1313859 | 3.4 | 20.7 | 37.0 | 220.9 | 0 |
+| always | write | 1917 | 4257.4 | 6263.1 | 7044.2 | 23368.0 | 0 |
+| always | read | 1200180 | 4.9 | 15.0 | 33.5 | 2083.9 | 0 |
+| interval | write | 303435 | 20.2 | 43.3 | 61.2 | 3053.8 | 0 |
+| interval | read | 1298765 | 4.8 | 14.5 | 27.8 | 139.2 | 0 |
+| never | write | 311072 | 21.1 | 46.4 | 67.8 | 2966.8 | 0 |
+| never | read | 1259842 | 4.5 | 15.8 | 35.5 | 389.4 | 0 |
 
 ### HTTP in-process (ops=50000, c=8)
 
 | sync | phase | ops/s | p50 µs | p95 µs | p99 µs | max µs | errors |
 |---|---|---|---|---|---|---|---|
-| always | write | 1538 | 5101.7 | 6466.2 | 7114.6 | 14998.5 | 0 |
-| always | read | 182420 | 38.3 | 88.5 | 130.1 | 1039.0 | 0 |
-| interval | write | 155343 | 41.1 | 100.7 | 167.4 | 3295.7 | 0 |
-| interval | read | 212094 | 37.4 | 43.5 | 48.1 | 69.7 | 0 |
-| never | write | 162404 | 41.7 | 95.1 | 146.0 | 2888.5 | 0 |
-| never | read | 210370 | 37.6 | 44.0 | 49.5 | 74.2 | 0 |
+| always | write | 1843 | 3957.0 | 6534.9 | 8312.0 | 24575.8 | 0 |
+| always | read | 106506 | 72.7 | 107.6 | 154.0 | 7232.5 | 0 |
+| interval | write | 96803 | 76.8 | 118.7 | 156.3 | 3247.6 | 0 |
+| interval | read | 110672 | 71.9 | 98.1 | 113.7 | 263.7 | 0 |
+| never | write | 96863 | 78.6 | 124.1 | 160.1 | 3264.7 | 0 |
+| never | read | 107822 | 73.2 | 101.8 | 122.8 | 271.7 | 0 |
 
 ### Group commit under `sync=always`
 
@@ -172,32 +192,83 @@ build/cadibench engine -sync always -c 64  -n 100000 -json benchmarks/engine-syn
 build/cadibench engine -sync always -c 256 -n 100000 -json benchmarks/engine-sync-always-c256.json
 ```
 
-| concurrency | write ops/s | p50 µs | p99 µs | writes per fsync (approx.) |
-|---|---|---|---|---|
-| 8 | 1791 | 4714.6 | 7731.3 | about 8 |
-| 64 | 10613 | 6010.8 | 9013.8 | about 60 |
-| 256 | 36595 | 6934.0 | 10265.4 | about 250 |
+| concurrency | write ops/s | p50 µs | p99 µs |
+|---|---|---|---|
+| 8 | 1917 | 4257.4 | 7044.2 |
+| 64 | 11863 | 5274.2 | 8387.7 |
+| 256 | 40153 | 6077.7 | 10427.8 |
 
-At c=64 and c=256 the read phase has a much higher p99 (0.9 ms and 4.0 ms). That comes from running
+At c=64 and c=256 the read phase has a much higher p99 (0.7 ms and 3.2 ms). That comes from running
 64 or 256 threads on 8 cores (scheduler queueing), not from the engine; read throughput stays
-around 1.4M ops/s.
+between 1.26M and 1.44M ops/s.
 
 ### Takeaways
 
-- `interval` (default fsync every 100 ms) costs about 11% of write throughput compared with
-  `never`, and loses at most about 100 ms of acknowledged writes if the machine crashes. A process
-  crash loses nothing, because data is already in the OS page cache.
+- `interval` (default fsync every 100 ms) and `never` write at about the same speed here (303k and
+  311k). `interval` loses at most about 100 ms of acknowledged writes if the machine loses power. A
+  process crash loses nothing, because data is already in the OS page cache.
 - `always` is limited by F_FULLFSYNC latency on macOS. Use many concurrent writers or `POST
   /v1/batch` to amortize each fsync. On Linux, expect much higher numbers.
-- The sync mode does not affect reads.
-- Over HTTP, a request takes about 40 µs end to end (p50), and that dominates the engine cost. For
-  bulk loads use `/v1/batch`, or embed the C++ library directly.
+- The sync mode has no clear effect on reads.
+- Over HTTP, a request takes about 70 to 80 µs end to end (p50), and that dominates the engine cost.
+  For bulk loads use `/v1/batch`, or embed the C++ library directly.
+
+## 3. Purge: removing keys for good
+
+`Delete` only hides a key. To get its old values out of the files you either run `Compact`, which
+rewrites everything, or [`Purge`](docs/PURGE.md), which rewrites only the tables that hold the key.
+
+```
+build/cadibench purge -json benchmarks/purge.json
+```
+
+Raw JSON: [`benchmarks/purge.json`](benchmarks/purge.json)
+
+**How it is measured.** 2,000,000 keys with 500-byte random values are written once each, in random
+order, with compaction running inline, so every run builds the same database: 34 tables,
+1,007 MiB, in tiers of 2, 2, 6 and 24 tables. Each measurement works on a fresh, fsynced copy of
+that directory, with auto-compaction off so nothing else runs during a timed call. The single-key
+purges all run one after another on one copy, because a purge leaves every table where it was.
+Sync mode is `interval`; a purge syncs its mark in every mode. After each case the benchmark checks
+that the removed keys read as missing, that 1,000 sampled keys (less any removed ones) still have
+their values, and that no file contains the bytes of a removed key. There were no errors.
+
+| case | calls | keys per call | median ms | p95 ms | MiB written per call | tables rewritten | median ms over five runs |
+|---|---|---|---|---|---|---|---|
+| Delete + Compact | 3 | 1 | 1,783 | 1,822 | 1,007 | 34 | 964 to 1,783 |
+| Purge | 20 | 1 | 62 | 77 | 32 | 2 | 51 to 95 |
+| Purge, 100 keys in one call | 3 | 100 | 1,140 | 1,203 | 922 | 31 | 769 to 1,634 |
+| Purge, 100 keys one at a time | 100 | 1 | 63 | 73 | 32 | 2 | 49 to 93 |
+
+The saved file is the middle one of five runs, ordered by the single-key purge. In it, the 100 calls
+one at a time took 6.4 s and wrote 3,144 MiB in total.
+
+**How to read it.**
+
+- One key: Purge wrote 31 times less than Delete + Compact. It was 13 to 34 times faster across the
+  five runs. Times moved a lot from run to run and I don't know why; the byte counts did not move.
+- "Tables rewritten" is 2 for one key: the 32 MiB table that holds it, and the tiny table that the
+  purge's own flush creates for the delete marker, which ends up empty and is removed.
+- One call for 100 keys beats 100 calls, because a table with several of the keys is rewritten once.
+- 100 random keys are spread over 31 of the 34 tables. At that point Purge does about the same work
+  as a full compaction, and was not reliably faster (in one run it took 1,634 ms against 1,207 ms).
+
+**Limits.**
+
+- The cost grows with the number of tables that hold the key. Here each key has one copy. A key
+  that was overwritten many times can sit in several tables.
+- One key in one 32 MiB table still means rewriting 32 MiB.
+- Purge flushes the memtable first. It was empty here, so a busy database pays up to one memtable
+  (4 MiB by default) more.
+- "MiB written" counts table files only, not the log or the `MANIFEST`.
+- The files were in the OS page cache, and this is one machine with macOS `F_FULLFSYNC`.
 
 ## Reproducing
 
 ```sh
 make bench                 # = bin/cadibench all -json bench.json
 make bench-quick           # smoke run, a few seconds
+bin/cadibench purge        # about 1 GiB of data; needs a few GiB free under $TMPDIR
 bin/cadibench http -url http://localhost:7070 -token "$CADICONT_TOKEN"   # against a running server
 ```
 

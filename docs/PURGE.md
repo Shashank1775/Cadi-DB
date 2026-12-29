@@ -16,28 +16,45 @@ only the files that contain the key.
 ## The promise
 
 `Purge(keys)` returns OK only when no file the database owns contains those keys or any value they
-ever had. If the machine loses power at any point during a purge, then after the next `Open` either
+ever had (unless someone wrote them again while it ran). If the machine loses power at any point
+during a purge, then after the next `Open` either
 
-- the purge never started, and the keys still have their old values, or
-- the purge finished, and no file contains them.
+- the purge never started, or
+- the purge finished, and no file contains the keys or their old values.
 
-There is no third outcome.
+There is no third outcome. If it never started, the database is as it would be after any crash at
+that moment. With `sync=always` the keys have their latest values. With `interval` or `never`,
+recent writes that had not reached the disk can be lost, including writes to these keys and to
+others.
+
+If `Purge` returns an error, do not treat it as done. Once the mark is written the keys read as
+deleted, but files may still hold them. Call `Purge` again, or close and reopen the database, which
+finishes pending purges. If an old file cannot be deleted, both keep failing until it can be.
 
 ## The steps
 
-1. **Mark.** Append one record to the write-ahead log that says "purge these keys", and fsync it.
-   Readers treat it as a delete. This single record is the point of no return: before it is durable,
-   the purge has not happened; after it, recovery will finish the job.
+1. **Mark.** Append one record to the write-ahead log that says "purge these keys", and fsync it
+   (in every sync mode; in `interval` and `never` the directory is fsynced too). Readers treat it as
+   a delete. This single record is the point of no return: before it is durable, the purge has not
+   happened; after it, recovery will finish the job.
 2. **Flush.** Write the in-memory table out as an SSTable and delete the old logs, because the logs
    contain the values too. The same atomic `MANIFEST` update that adds the new table also records the
-   pending purge, so the intent is never only in a log that is about to be deleted.
+   pending purge, so the intent is never only in a log that is about to be deleted. While the purge
+   is pending, the `MANIFEST` holds the keys in hex.
 3. **Find.** For each table, check its key range, then its Bloom filter, then the one block that
    could hold the key. Most tables are ruled out without reading any data.
 4. **Rewrite.** Copy each table that has the key into a new file, leaving the key out.
 5. **Swap.** One atomic `MANIFEST` update replaces the old tables with the new ones and clears the
    pending purge.
-6. **Wait and check.** Wait until no reader still has an old file open, unlink the old files, fsync
-   the directory, and look again to confirm that nothing is left. Then return the receipt.
+6. **Wait and check.** Wait until the old files are unlinked, which happens when the last reader
+   lets go of them. This covers every table retired up to the purge's position, including ones a
+   compaction replaced earlier, so a slow read of unrelated keys can delay a purge. Then list the
+   directory and delete any older file the database no longer uses. There is one only if deleting it
+   failed before, and it could hold the keys. Finally fsync the directory, look again to confirm that
+   nothing is left, and return the receipt.
+
+A build from before Purge ignores the pending purges in the `MANIFEST` and would not finish them.
+Open such a directory with a current build.
 
 ## Why rewrite tables one by one instead of merging them?
 
@@ -72,7 +89,8 @@ the merged table.
 Purge rewrites one table for each place the key is found. Compaction limits tables to about 32 MiB by
 splitting its output into several files with separate key ranges, so the cost depends on how many
 versions of the key are lying around, not on the size of the database. Purging many keys in one call
-is cheaper than one at a time, because a table that holds several of them is rewritten once.
+is cheaper than one at a time, because a table that holds several of them is rewritten once. When
+the keys are spread over most of the tables, a purge costs about as much as `Compact`.
 
 Measurements are in [BENCHMARKS.md](../BENCHMARKS.md).
 
@@ -96,7 +114,8 @@ The [live demo](https://cadi-db.vercel.app) runs the same crash simulator in the
 
 ## Prior work
 
-[Lethe](https://arxiv.org/abs/2006.04777) (SIGMOD 2020) gives an LSM tree a deadline for making deletes
-permanent by choosing which files to compact. Purge is simpler and more direct: it acts on specific
-keys right away and reports when they are gone. Another approach is to encrypt each user's data with its own key and
-delete the key, which also covers backups but means managing a key per user.
+[Lethe](https://arxiv.org/abs/2006.04777) (SIGMOD 2020) gives an LSM tree a deadline for making
+deletes permanent by choosing which files to compact. Purge is simpler and more direct: it acts on
+specific keys right away and reports when they are gone. Another approach is to encrypt each
+user's data with its own key and delete the key, which also covers backups but means managing a
+key per user.

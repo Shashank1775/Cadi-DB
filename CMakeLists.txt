@@ -87,6 +87,7 @@ add_library(cadibench_lib STATIC
   tools/cadibench/common.cpp
   tools/cadibench/engine.cpp
   tools/cadibench/http.cpp
+  tools/cadibench/purge.cpp
   tools/cadibench/report.cpp
 )
 target_include_directories(cadibench_lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

@@ -1,6 +1,6 @@
 # cadicont (Node.js client)
 
-Zero-dependency Node.js client for the CadiCont key-value database HTTP API.
+Zero-dependency Node.js client for the Cadi DB key-value database HTTP API.
 
 ## Install
 

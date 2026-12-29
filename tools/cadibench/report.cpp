@@ -76,6 +76,29 @@ void WritePair(cadicont::JsonWriter& w, const BloomPair& p) {
   w.EndObject();
 }
 
+std::string PurgeRow(const char* name, const PurgeRun& r) {
+  return Fmt("| %s | %lld | %lld | %.1f | %.1f | %.0f | %.1f | %.1f | %lld | %lld |", name,
+             static_cast<long long>(r.calls), static_cast<long long>(r.keys_per_call), r.median_ms,
+             r.p95_ms, r.total_ms, static_cast<double>(r.median_bytes_written) / (1 << 20),
+             static_cast<double>(r.total_bytes_written) / (1 << 20),
+             static_cast<long long>(r.median_tables_rewritten), static_cast<long long>(r.errors));
+}
+
+void WritePurgeRun(cadicont::JsonWriter& w, const PurgeRun& r) {
+  w.BeginObject();
+  w.Key("calls").Int(r.calls);
+  w.Key("keys_per_call").Int(r.keys_per_call);
+  w.Key("median_ms").Double(r.median_ms);
+  w.Key("p95_ms").Double(r.p95_ms);
+  w.Key("total_ms").Double(r.total_ms);
+  w.Key("median_bytes_read").Int(r.median_bytes_read);
+  w.Key("median_bytes_written").Int(r.median_bytes_written);
+  w.Key("total_bytes_written").Int(r.total_bytes_written);
+  w.Key("median_tables_rewritten").Int(r.median_tables_rewritten);
+  w.Key("errors").Int(r.errors);
+  w.EndObject();
+}
+
 }  // namespace
 
 void RenderMarkdown(std::ostream& w, const Report& rep) {
@@ -103,6 +126,17 @@ void RenderMarkdown(std::ostream& w, const Report& rep) {
     w << Fmt("| negative | %.2fx |\n", b.negative.speedup);
     w << Fmt("| positive | %.2fx |\n", b.positive.speedup);
     w << "\n";
+  }
+  if (rep.purge) {
+    const PurgeSection& p = *rep.purge;
+    w << "## purge (keys=" << p.keys << ", value=" << p.value_size << "B, tables=" << p.tables
+      << Fmt(", table MiB=%.1f", static_cast<double>(p.table_bytes) / (1 << 20)) << ")\n";
+    w << "| case | calls | keys/call | median ms | p95 ms | total ms | median MiB written | "
+         "total MiB written | tables rewritten | errors |\n|---|---|---|---|---|---|---|---|---|---|\n";
+    w << PurgeRow("delete + compact", p.delete_compact) << "\n";
+    w << PurgeRow("purge", p.purge_one) << "\n";
+    w << PurgeRow("purge, one call", p.purge_batch) << "\n";
+    w << PurgeRow("purge, one by one", p.purge_each) << "\n\n";
   }
   w.flush();
 }
@@ -158,6 +192,26 @@ std::string ReportJson(const Report& rep) {
     WritePair(w, b.negative);
     w.Key("positive");
     WritePair(w, b.positive);
+    w.EndObject();
+  }
+  if (rep.purge) {
+    const PurgeSection& p = *rep.purge;
+    w.Key("purge").BeginObject();
+    w.Key("keys").Int(p.keys);
+    w.Key("value_size").Int(p.value_size);
+    w.Key("tables").Int(p.tables);
+    w.Key("table_bytes").Int(p.table_bytes);
+    w.Key("tables_per_tier").BeginArray();
+    for (int64_t n : p.tables_per_tier) w.Int(n);
+    w.EndArray();
+    w.Key("delete_compact");
+    WritePurgeRun(w, p.delete_compact);
+    w.Key("purge_one");
+    WritePurgeRun(w, p.purge_one);
+    w.Key("purge_batch");
+    WritePurgeRun(w, p.purge_batch);
+    w.Key("purge_each");
+    WritePurgeRun(w, p.purge_each);
     w.EndObject();
   }
   w.EndObject();

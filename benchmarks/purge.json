@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "timestamp": "2026-12-29T00:11:15Z",
+  "compiler": "clang 16.0.0",
+  "os": "darwin",
+  "arch": "arm64",
+  "num_cpu": 8,
+  "config": {
+    "subcommand": "purge",
+    "n": 2000000,
+    "c": 8,
+    "value_size": 500,
+    "sync": "interval",
+    "quick": false,
+    "seed": 1,
+    "tables": 16
+  },
+  "purge": {
+    "keys": 2000000,
+    "value_size": 500,
+    "tables": 34,
+    "table_bytes": 1055986223,
+    "tables_per_tier": [
+      2,
+      2,
+      6,
+      24
+    ],
+    "delete_compact": {
+      "calls": 3,
+      "keys_per_call": 1,
+      "median_ms": 1782.864458,
+      "p95_ms": 1821.835542,
+      "total_ms": 4628.513,
+      "median_bytes_read": 1055986223,
+      "median_bytes_written": 1055986645,
+      "total_bytes_written": 3167959935,
+      "median_tables_rewritten": 34,
+      "errors": 0
+    },
+    "purge_one": {
+      "calls": 20,
+      "keys_per_call": 1,
+      "median_ms": 62.052333,
+      "p95_ms": 76.994583,
+      "total_ms": 1269.0015429999996,
+      "median_bytes_read": 33740495,
+      "median_bytes_written": 33739837,
+      "total_bytes_written": 657640359,
+      "median_tables_rewritten": 2,
+      "errors": 0
+    },
+    "purge_batch": {
+      "calls": 3,
+      "keys_per_call": 100,
+      "median_ms": 1139.6585,
+      "p95_ms": 1202.966916,
+      "total_ms": 3431.2692080000006,
+      "median_bytes_read": 967183875,
+      "median_bytes_written": 967128201,
+      "total_bytes_written": 2910652545,
+      "median_tables_rewritten": 31,
+      "errors": 0
+    },
+    "purge_each": {
+      "calls": 100,
+      "keys_per_call": 1,
+      "median_ms": 62.957208,
+      "p95_ms": 72.999792,
+      "total_ms": 6372.298291999997,
+      "median_bytes_read": 33841871,
+      "median_bytes_written": 33841213,
+      "total_bytes_written": 3297014999,
+      "median_tables_rewritten": 2,
+      "errors": 0
+    }
+  }
+}
