@@ -11,6 +11,9 @@ namespace lsm {
 // Entry kinds.
 inline constexpr uint8_t kKindDelete = 0;
 inline constexpr uint8_t kKindPut = 1;
+// A purge mark appears only in WAL payloads, encoded like a delete. The memtable turns it
+// into a tombstone; SSTables never contain it (see docs/FORMAT.md).
+inline constexpr uint8_t kKindPurge = 2;
 
 inline void PutFixed32(char* dst, uint32_t v) {
   for (int i = 0; i < 4; i++) dst[i] = static_cast<char>(v >> (8 * i));
@@ -78,10 +81,10 @@ inline size_t EntryLen(std::string_view key, std::string_view value) {
 }
 
 // AppendEntry appends kind|uvarint(len(key))|uvarint(len(value))|key|value. For a
-// delete the value is ignored (encoded with length 0).
+// delete or purge mark the value is ignored (encoded with length 0).
 inline void AppendEntry(std::string* dst, uint8_t kind, std::string_view key,
                         std::string_view value) {
-  if (kind == kKindDelete) value = {};
+  if (kind != kKindPut) value = {};
   dst->push_back(static_cast<char>(kind));
   AppendUvarint(dst, key.size());
   AppendUvarint(dst, value.size());
@@ -97,16 +100,16 @@ struct DecodedEntry {
 };
 
 // DecodeEntry decodes the entry at *p and advances *p. It returns false if the bytes
-// are malformed: empty, unknown kind, bad uvarint, a delete with a non-zero value
-// length, or lengths running past end.
+// are malformed: empty, unknown kind, bad uvarint, a delete or purge mark with a non-zero
+// value length, or lengths running past end.
 inline bool DecodeEntry(const char** p, const char* end, DecodedEntry* e) {
   const char* q = *p;
   if (q >= end) return false;
   uint8_t kind = static_cast<uint8_t>(*q++);
-  if (kind != kKindDelete && kind != kKindPut) return false;
+  if (kind != kKindDelete && kind != kKindPut && kind != kKindPurge) return false;
   uint64_t klen, vlen;
   if (!GetUvarint(&q, end, &klen) || !GetUvarint(&q, end, &vlen)) return false;
-  if (kind == kKindDelete && vlen != 0) return false;
+  if (kind != kKindPut && vlen != 0) return false;
   uint64_t rem = static_cast<uint64_t>(end - q);
   if (klen > rem || vlen > rem - klen) return false;
   e->kind = kind;

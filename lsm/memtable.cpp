@@ -119,7 +119,12 @@ Status MemTable::Apply(std::string_view payload) {
   while (p < end) {
     DecodeEntry(&p, end, &e);  // validated above
     Node* x = FindGE(e.key, prev);
-    const Value* v = NewValue(e.kind, e.value);
+    uint8_t kind = e.kind;
+    if (kind == kKindPurge) {
+      purge_keys_.emplace(e.key);
+      kind = kKindDelete;
+    }
+    const Value* v = NewValue(kind, e.value);
     if (x != nullptr && x->key() == e.key) {
       const Value* old = x->value.load(std::memory_order_relaxed);
       size_.fetch_add(static_cast<int64_t>(e.value.size()) - static_cast<int64_t>(old->len),

@@ -354,6 +354,40 @@ BOOST_AUTO_TEST_CASE(main_exit_codes) {
   BOOST_TEST(Main({"-h"}, out, err) == 0);
 }
 
+BOOST_AUTO_TEST_CASE(parse_purge_defaults) {
+  Config c = MustParse({"purge"});
+  BOOST_TEST(c.n == 2000000);
+  BOOST_TEST(c.value_size == 500);
+  Config q = MustParse({"purge", "-quick"});
+  BOOST_TEST(q.n == 100000);
+  BOOST_TEST(q.value_size == 500);
+  Config d = MustParse({"purge", "-n", "700", "-value-size", "9"});
+  BOOST_TEST(d.n == 700);
+  BOOST_TEST(d.value_size == 9);
+}
+
+BOOST_AUTO_TEST_CASE(main_purge_small) {
+  testutil::TempDir dir, jdir;
+  std::string json_path = jdir.path() + "/p.json";
+  std::ostringstream out, err;
+  int code = Main({"purge", "-n", "20000", "-value-size", "100", "-dir", dir.path(), "-json",
+                   json_path},
+                  out, err);
+  BOOST_REQUIRE_MESSAGE(code == 0, err.str());
+  BOOST_TEST(Contains(out.str(), "## purge (keys=20000, value=100B"), out.str());
+  BOOST_TEST(Contains(out.str(), "| delete + compact | 3 | 1 |"), out.str());
+  BOOST_TEST(!Contains(out.str(), "## engine"));
+  json::object rep = json::parse(testutil::ReadFile(json_path)).as_object();
+  BOOST_TEST(!rep.contains("engine"));
+  json::object p = rep["purge"].as_object();
+  BOOST_TEST(p["keys"].to_number<int64_t>() == 20000);
+  BOOST_TEST(p["table_bytes"].to_number<int64_t>() > 0);
+  BOOST_TEST(p["purge_one"].at("calls").to_number<int64_t>() == 20);
+  BOOST_TEST(p["purge_batch"].at("keys_per_call").to_number<int64_t>() == 100);
+  BOOST_TEST(p["purge_each"].at("calls").to_number<int64_t>() == 100);
+  BOOST_TEST(DirEmpty(dir.path()));
+}
+
 BOOST_AUTO_TEST_CASE(main_all_small) {
   testutil::TempDir dir, jdir;
   std::string json_path = jdir.path() + "/b.json";
@@ -478,6 +512,42 @@ BOOST_AUTO_TEST_CASE(bloom_more_tables_than_keys) {
     BOOST_TEST(p->off.phase.errors == 0);
     BOOST_TEST(p->on.phase.errors == 0);
   }
+  BOOST_TEST(DirEmpty(dir.path()));
+}
+
+BOOST_AUTO_TEST_CASE(purge) {
+  testutil::TempDir dir;
+  PurgeSection sec;
+  BOOST_REQUIRE(RunPurge(SmallConfig("purge", 30000, 1, 200, dir.path()), &sec).ok());
+  BOOST_TEST(sec.keys == 30000);
+  BOOST_TEST(sec.tables >= 1);
+  for (const PurgeRun* r : {&sec.delete_compact, &sec.purge_one, &sec.purge_batch,
+                            &sec.purge_each}) {
+    BOOST_TEST(r->errors == 0);
+    BOOST_TEST(r->median_ms > 0);
+    BOOST_TEST(r->median_bytes_written > 0);
+    BOOST_TEST((r->median_ms <= r->p95_ms && r->p95_ms <= r->total_ms));
+  }
+  // A full compaction rewrites everything; a purge only the tables that hold the key.
+  BOOST_TEST(sec.delete_compact.median_bytes_written > sec.purge_one.median_bytes_written);
+  BOOST_TEST(sec.purge_one.median_tables_rewritten >= 1);
+  // Plus the small table that the purge's own flush writes for the mark.
+  BOOST_TEST(sec.purge_batch.median_tables_rewritten <= sec.tables + 1);
+  BOOST_TEST(DirEmpty(dir.path()));
+}
+
+BOOST_AUTO_TEST_CASE(purge_tiny_and_errors_count) {
+  testutil::TempDir dir;
+  PurgeSection sec;
+  BOOST_REQUIRE(RunPurge(SmallConfig("purge", 5, 1, 8, dir.path()), &sec).ok());
+  BOOST_TEST(sec.purge_one.calls == 5);
+  BOOST_TEST(sec.purge_batch.keys_per_call == 1);
+  Report rep;
+  rep.purge = sec;
+  BOOST_TEST(SectionErrors(rep) == 0);
+  rep.purge->purge_each.errors = 2;
+  BOOST_TEST(SectionErrors(rep) == 2);
+  BOOST_TEST(!RunPurge(SmallConfig("purge", 2, 1, 8, dir.path()), &sec).ok());
   BOOST_TEST(DirEmpty(dir.path()));
 }
 

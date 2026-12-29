@@ -1,4 +1,4 @@
-// cadibench: benchmarks for the CadiCont engine, HTTP server and bloom filters.
+// cadibench: benchmarks for the Cadi DB engine, HTTP server, bloom filters and purge.
 #pragma once
 
 #include <chrono>
@@ -28,9 +28,18 @@ inline constexpr int kValuePoolSize = 1024;  // distinct pre-generated random va
 inline constexpr char kInProcessLabel[] = "in-process";
 inline constexpr int kBloomBatchOps = 1000;  // puts per batch while building bloom tables
 
+// The purge workload defaults to more, larger values: about 1 GiB of tables.
+inline constexpr int kPurgeDefaultN = 2000000;
+inline constexpr int kPurgeQuickN = 100000;
+inline constexpr int kPurgeDefaultValueSize = 500;
+inline constexpr int kCompactRuns = 3;      // delete + compact, each on a fresh copy
+inline constexpr int kPurgeOneRuns = 20;    // single-key purges
+inline constexpr int kPurgeBatchKeys = 100;  // keys per batched purge (fewer if -n < 1000)
+inline constexpr int kPurgeBatchRuns = 3;
+
 // Config is the validated, effective configuration passed to the runners.
 struct Config {
-  std::string subcommand;  // "engine" | "http" | "bloom" | "all"
+  std::string subcommand;  // "engine" | "http" | "bloom" | "purge" | "all"
   int n = 0;               // effective -n (>= 1); already reflects -quick
   int c = 0;               // -c (>= 1)
   int value_size = 0;      // -value-size (>= 0)
@@ -81,6 +90,22 @@ struct BloomSection {
   BloomPair negative, positive;
 };
 
+// PurgeRun summarizes the calls of one way of removing keys. Times are per call.
+struct PurgeRun {
+  int64_t calls = 0, keys_per_call = 0;
+  double median_ms = 0, p95_ms = 0, total_ms = 0;
+  int64_t median_bytes_read = 0, median_bytes_written = 0, total_bytes_written = 0;
+  int64_t median_tables_rewritten = 0;
+  int64_t errors = 0;  // failed calls and failed checks
+};
+
+struct PurgeSection {
+  int64_t keys = 0, value_size = 0;
+  int64_t tables = 0, table_bytes = 0;  // the database every measurement starts from
+  std::vector<int64_t> tables_per_tier;
+  PurgeRun delete_compact, purge_one, purge_batch, purge_each;
+};
+
 struct Report {
   int version = kReportVersion;
   std::string timestamp;  // RFC 3339, UTC
@@ -91,6 +116,7 @@ struct Report {
   std::optional<EngineSection> engine;
   std::optional<HttpSection> http;
   std::optional<BloomSection> bloom;
+  std::optional<PurgeSection> purge;
 };
 
 // KeyName returns the benchmark key for index i: "key%016d".
@@ -141,6 +167,7 @@ Phase RunPhase(int64_t total, int c, const OpFunc& op, lsm::Status* first_err);
 lsm::Status RunEngine(const Config& cfg, EngineSection* out);
 lsm::Status RunHttp(const Config& cfg, HttpSection* out);
 lsm::Status RunBloom(const Config& cfg, BloomSection* out);
+lsm::Status RunPurge(const Config& cfg, PurgeSection* out);
 
 // RenderMarkdown writes the human-readable report.
 void RenderMarkdown(std::ostream& w, const Report& rep);

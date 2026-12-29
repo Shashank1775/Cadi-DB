@@ -24,6 +24,7 @@ Options SanitizeOptions(Options o) {
   }
   if (o.max_immutable_memtables <= 0) o.max_immutable_memtables = 2;
   if (o.l0_stop_writes <= 0) o.l0_stop_writes = 12;
+  if (o.max_table_bytes <= 0) o.max_table_bytes = 32 << 20;
   return o;
 }
 
@@ -75,6 +76,9 @@ Status DB::Write(const Batch& b) { return impl_->Write(b); }
 Status DB::Scan(const ScanOptions& opts, ScanResult* out) { return impl_->Scan(opts, out); }
 Status DB::Flush() { return impl_->Flush(); }
 Status DB::Compact() { return impl_->Compact(); }
+Status DB::Purge(const std::vector<std::string>& keys, PurgeReceipt* receipt) {
+  return impl_->Purge(keys, receipt);
+}
 void DB::SetBloomEnabled(bool enabled) { impl_->SetBloomEnabled(enabled); }
 bool DB::BloomEnabled() const { return impl_->BloomEnabled(); }
 Stats DB::GetStats() const { return impl_->GetStats(); }
@@ -103,6 +107,9 @@ void DB::Impl::Log(const std::string& msg) const {
 }
 
 Status DB::Impl::Open() {
+  if (opts_.inline_background && opts_.sync_mode == SyncMode::kInterval) {
+    return Status::InvalidArgument("inline_background cannot be combined with SyncMode::kInterval");
+  }
   Status s = CreateDirAll(dir_);
   if (!s.ok()) return s;
   s = DirLock::Acquire(dir_, &lock_);
@@ -116,6 +123,10 @@ Status DB::Impl::Open() {
     mem_.reset();
     lock_.reset();
     return s;
+  }
+  if (opts_.inline_background) {
+    RunBackgroundInline();
+    return Status::OK();
   }
   flusher_ = std::thread([this] { FlusherLoop(); });
   compactor_ = std::thread([this] { CompactorLoop(); });
@@ -140,6 +151,10 @@ Status DB::Impl::Recover() {
   uint64_t manifest_next = 0;
   if (found) {
     manifest_next = mf.next_file_num;
+    {
+      std::lock_guard m(manifest_mu_);
+      purges_ = mf.purges;
+    }
     for (const ManifestTable& mt : mf.tables) {
       TablePtr t;
       s = Table::Open(SstFileName(dir_, mt.num), mt.num, &t);
@@ -189,7 +204,7 @@ Status DB::Impl::Recover() {
     int n = 0;
     s = ReplayWal(path, [&](std::string_view p) { return mem.Apply(p); }, &n);
     if (!s.ok()) return s;
-    Log("lsm: replayed " + std::to_string(n) + " records from " + path.substr(dir_.size() + 1));
+    Log("lsm: replayed " + std::to_string(n) + " records from " + FileBaseName(path));
   }
 
   if (mem.Count() > 0) {
@@ -197,11 +212,15 @@ Status DB::Impl::Recover() {
     s = WriteMemTableToTable(mem, &t);
     if (!s.ok()) return s;
     {
+      // The table and the pending purges go into one MANIFEST write, before the logs that
+      // hold the marked values are deleted.
+      PurgeEdit pe;
+      for (const std::string& key : mem.PurgeKeys()) pe.add.push_back({key, t->seq});
       std::lock_guard m(manifest_mu_);
-      s = InstallVersion({t}, {});
+      s = InstallVersion({t}, {}, pe);
     }
     if (!s.ok()) {
-      t->obsolete.store(true);
+      if (s.Is(Code::kClosed)) t->obsolete.store(true);
       return s;
     }
     CounterSet::Add(ctr_.Local().flushes);
@@ -221,6 +240,16 @@ Status DB::Impl::Recover() {
     mem_->wal_num = num;
     InstallSuperVersionLocked();
   }
+  // Finish every purge that was pending in the MANIFEST or came from the logs, before any
+  // thread starts. The rewrite unlinks the old tables as soon as it lets go of them.
+  {
+    RewriteResult r;
+    s = RewritePending(&r);
+    if (s.ok() && !r.handled.empty()) s = RemoveStrays(next_file_num_.load(), nullptr);
+    if (!s.ok()) return s;
+  }
+  // This MANIFEST write ends with a directory fsync, which makes the unlinks above (and
+  // those of the old logs) durable, so nothing can come back once Open returns.
   std::lock_guard m(manifest_mu_);
   return InstallVersion({}, {});
 }
@@ -232,6 +261,7 @@ Status DB::Impl::Close() {
     closed_ = true;
     closed_flag_.store(true);
     bg_cv_.notify_all();
+    retired_->Wake();
     // Queued writers fail one after another once they reach the front.
     writers_empty_cv_.wait(l, [&] { return writers_.empty(); });
   }
@@ -246,6 +276,9 @@ Status DB::Impl::Close() {
   for (std::thread* t : {&flusher_, &compactor_, &syncer_}) {
     if (t->joinable()) t->join();
   }
+  // Inline mode has no threads to join: wait for a flush that another caller is running.
+  // Later ones see closed_ and return at once.
+  if (opts_.inline_background) std::lock_guard fl(flush_mu_);
 
   // Wait for a manual Compact to notice the close and back out.
   std::lock_guard cl(compact_mu_);
@@ -329,6 +362,7 @@ Stats DB::Impl::GetStats() const {
   s.bloom_negatives = ld(c.bloom_negatives);
   s.bloom_false_positives = ld(c.bloom_false_positives);
   s.table_block_reads = ld(c.table_block_reads);
+  s.purges = ld(c.purges);
   return s;
 }
 
@@ -354,7 +388,7 @@ std::shared_ptr<const SuperVersion> DB::Impl::GetSuperVersion() const {
 }
 
 Status DB::Impl::InstallVersion(const std::vector<TablePtr>& add,
-                                const std::vector<TablePtr>& remove) {
+                                const std::vector<TablePtr>& remove, const PurgeEdit& pe) {
   if (closed_flag_.load()) return Status::Closed();
   VersionPtr old;
   {
@@ -370,12 +404,46 @@ Status DB::Impl::InstallVersion(const std::vector<TablePtr>& add,
   list.insert(list.end(), add.begin(), add.end());
   VersionPtr nv = MakeVersion(std::move(list));
 
+  // Pending purges: clear the finished ones, add the new ones (one entry per key, the
+  // highest seq wins), then move those whose table is being merged away.
+  std::vector<ManifestPurge> purges = purges_;
+  for (const ManifestPurge& c : pe.clear) {
+    purges.erase(std::remove(purges.begin(), purges.end(), c), purges.end());
+  }
+  for (const ManifestPurge& a : pe.add) {
+    auto it = std::find_if(purges.begin(), purges.end(),
+                           [&](const ManifestPurge& p) { return p.key == a.key; });
+    if (it == purges.end()) {
+      purges.push_back(a);
+    } else {
+      it->seq = std::max(it->seq, a.seq);
+    }
+  }
+  if (pe.move_to != 0) {
+    for (ManifestPurge& p : purges) {
+      for (const TablePtr& t : remove) {
+        if (t->seq == p.seq) {
+          p.seq = pe.move_to;
+          break;
+        }
+      }
+    }
+  }
+  std::sort(purges.begin(), purges.end(),
+            [](const ManifestPurge& a, const ManifestPurge& b) { return a.key < b.key; });
+
   Manifest mf;
   mf.next_file_num = next_file_num_.load();
   for (const TablePtr& t : nv->tables) mf.tables.push_back({t->num, t->seq, t->tier});
+  mf.purges = purges;
   Status s = WriteManifest(dir_, mf);
   if (!s.ok()) return s;
-  for (const TablePtr& t : remove) t->obsolete.store(true);
+  purges_ = std::move(purges);
+  for (const TablePtr& t : remove) {
+    t->retired = retired_;
+    retired_->Add(t->num, t->seq);
+    t->obsolete.store(true);
+  }
   {
     std::lock_guard l(mu_);
     current_ = nv;

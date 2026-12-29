@@ -1,5 +1,6 @@
 #include "server/util.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>

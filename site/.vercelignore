@@ -1,0 +1,5 @@
+# The engine is compiled to WebAssembly locally, so only the finished build is uploaded.
+*
+!dist
+!dist/**
+!vercel.json

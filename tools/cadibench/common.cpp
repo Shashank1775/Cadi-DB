@@ -169,6 +169,10 @@ int64_t SectionErrors(const Report& rep) {
       n += p->off.phase.errors + p->on.phase.errors;
     }
   }
+  if (const auto& p = rep.purge) {
+    n += p->delete_compact.errors + p->purge_one.errors + p->purge_batch.errors +
+         p->purge_each.errors;
+  }
   return n;
 }
 

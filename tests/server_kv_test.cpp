@@ -187,9 +187,9 @@ BOOST_AUTO_TEST_CASE(stats_fields) {
       "table_bytes", "table_entries", "next_file_num", "bloom_enabled", "sync_mode",
       "auto_compaction", "gets", "puts", "deletes", "batches", "scans", "write_groups",
       "wal_syncs", "wal_bytes", "write_stalls", "flushes", "compactions",
-      "compaction_bytes_written", "table_probes", "bloom_checks", "bloom_negatives",
+      "compaction_bytes_written", "purges", "table_probes", "bloom_checks", "bloom_negatives",
       "bloom_false_positives", "table_block_reads"};
-  BOOST_TEST(keys.size() == 28u);
+  BOOST_TEST(keys.size() == 29u);
   size_t i = 0;
   for (const auto& kv : v) {
     BOOST_REQUIRE(i < keys.size());

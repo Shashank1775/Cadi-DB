@@ -1,6 +1,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -633,6 +634,112 @@ BOOST_AUTO_TEST_CASE(concurrency) {
     BOOST_TEST(res.items.size() == static_cast<size_t>(keys_per));
   }
   Must(db->Close(), "Close");
+}
+
+BOOST_AUTO_TEST_CASE(flush_returns_after_old_wal_is_deleted) {
+  testutil::TempDir dir;
+  auto db = OpenDB(dir.path());
+  for (int i = 0; i < 100; i++) {
+    Must(db->Put(Key(i), "v"), "Put");
+    Must(db->Flush(), "Flush");
+    BOOST_REQUIRE_MESSAGE(testutil::CountFiles(dir.path(), ".log") == 1, "round " << i);
+  }
+}
+
+Options InlineOptions() {
+  Options opts;
+  opts.inline_background = true;
+  opts.memtable_size = 512;
+  opts.tier_fanout = 3;
+  return opts;
+}
+
+BOOST_AUTO_TEST_CASE(inline_mode_flushes_and_compacts) {
+  testutil::TempDir dir;
+  const int n = 600;
+  std::string value(40, 'x');
+  {
+    auto db = OpenDB(dir.path(), InlineOptions());
+    for (int i = 0; i < n; i++) Must(db->Put(Key(i % 200), value + std::to_string(i)), "Put");
+    for (int i = 0; i < 200; i += 3) Must(db->Delete(Key(i)), "Delete");
+    Stats st = db->GetStats();
+    BOOST_TEST(st.flushes > 0u);
+    BOOST_TEST(st.compactions > 0u);
+    BOOST_TEST(st.immutable_memtables == 0);
+    for (int i = 0; i < 200; i++) {
+      if (i % 3 == 0) {
+        BOOST_TEST(IsNotFound(*db, Key(i)));
+      } else {
+        int last = n - 200 + i;  // the last put of key i
+        BOOST_TEST(MustGet(*db, Key(i)) == value + std::to_string(last));
+      }
+    }
+    Must(db->Flush(), "Flush");
+    BOOST_TEST(testutil::CountFiles(dir.path(), ".log") == 1);
+    Must(db->Compact(), "Compact");
+    Must(db->Close(), "Close");
+  }
+  auto db = OpenDB(dir.path(), InlineOptions());
+  for (int i = 0; i < 200; i++) {
+    if (i % 3 == 0) {
+      BOOST_TEST(IsNotFound(*db, Key(i)));
+    } else {
+      BOOST_TEST(MustGet(*db, Key(i)) == value + std::to_string(n - 200 + i));
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(inline_mode_rejects_interval_sync) {
+  testutil::TempDir dir;
+  Options opts = InlineOptions();
+  opts.sync_mode = SyncMode::kInterval;
+  std::unique_ptr<DB> db;
+  Status s = DB::Open(dir.path(), opts, &db);
+  BOOST_TEST(s.Is(Code::kInvalidArgument));
+  BOOST_TEST(!db);
+}
+
+BOOST_AUTO_TEST_CASE(inline_mode_with_batches_and_concurrent_callers) {
+  testutil::TempDir dir;
+  auto db = OpenDB(dir.path(), InlineOptions());
+  const int threads = 4, per = 150;
+  std::atomic<int> errors{0};
+  std::vector<std::thread> ts;
+  for (int t = 0; t < threads; t++) {
+    ts.emplace_back([&, t] {
+      for (int i = 0; i < per; i++) {
+        Batch b;
+        b.Put(Fmt("t%d-%04d", t, i), std::string(30, 'a' + t));
+        b.Put(Fmt("t%d-last", t), Fmt("%d", i));
+        if (!db->Write(b).ok()) errors++;
+        if (i % 50 == 49 && !db->Flush().ok()) errors++;
+      }
+    });
+  }
+  for (auto& t : ts) t.join();
+  BOOST_TEST(errors.load() == 0);
+  for (int t = 0; t < threads; t++) {
+    for (int i = 0; i < per; i++) {
+      BOOST_REQUIRE(MustGet(*db, Fmt("t%d-%04d", t, i)) == std::string(30, 'a' + t));
+    }
+    BOOST_TEST(MustGet(*db, Fmt("t%d-last", t)) == Fmt("%d", per - 1));
+  }
+  Must(db->Close(), "Close");
+}
+
+BOOST_AUTO_TEST_CASE(inline_mode_never_waits_on_an_l0_limit_it_cannot_fix) {
+  // The limit is below the fanout, so no compaction ever brings L0 under it. A background
+  // thread would stall forever; inline mode must carry on.
+  for (bool compaction_off : {false, true}) {
+    testutil::TempDir dir;
+    Options opts = InlineOptions();
+    opts.disable_auto_compaction = compaction_off;
+    opts.l0_stop_writes = 1;
+    opts.tier_fanout = 8;
+    auto db = OpenDB(dir.path(), opts);
+    for (int i = 0; i < 100; i++) Must(db->Put(Key(i), std::string(40, 'v')), "Put");
+    for (int i = 0; i < 100; i++) BOOST_REQUIRE(MustGet(*db, Key(i)) == std::string(40, 'v'));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(destructor_closes) {

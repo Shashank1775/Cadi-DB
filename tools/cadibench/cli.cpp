@@ -19,8 +19,10 @@ namespace cadibench {
 namespace {
 
 constexpr char kUsage[] =
-    "usage: cadibench [engine|http|bloom|all] [flags]\n\n"
-    "If the subcommand is omitted (or the first argument starts with '-'), \"all\" is run.\n";
+    "usage: cadibench [engine|http|bloom|purge|all] [flags]\n\n"
+    "If the subcommand is omitted (or the first argument starts with '-'), \"all\" is run.\n"
+    "\"all\" leaves out purge, which needs a few GiB of disk. purge defaults to -n 2000000\n"
+    "(100000 with -quick) and -value-size 500.\n";
 
 std::string CompilerName() {
 #if defined(__clang__)
@@ -73,7 +75,7 @@ ParseResult ParseConfig(const std::vector<std::string>& args_in, std::ostream& e
     sub = args[0];
     args.erase(args.begin());
   }
-  if (sub != "engine" && sub != "http" && sub != "bloom" && sub != "all") {
+  if (sub != "engine" && sub != "http" && sub != "bloom" && sub != "purge" && sub != "all") {
     err << kUsage;
     *msg = "unknown subcommand \"" + sub + "\"";
     return ParseResult::kUsage;
@@ -114,6 +116,10 @@ ParseResult ParseConfig(const std::vector<std::string>& args_in, std::ostream& e
     return ParseResult::kUsage;
   }
   int eff_n = quick && !fs.IsSet("n") ? kQuickN : n;
+  if (sub == "purge") {
+    if (!fs.IsSet("n")) eff_n = quick ? kPurgeQuickN : kPurgeDefaultN;
+    if (!fs.IsSet("value-size")) value_size = kPurgeDefaultValueSize;
+  }
   lsm::SyncMode mode;
   lsm::Status s = lsm::ParseSyncMode(sync_name, &mode);
   if (!s.ok()) {
@@ -225,6 +231,13 @@ int Main(const std::vector<std::string>& args, std::ostream& out, std::ostream& 
     rep.bloom.emplace();
     lsm::Status s = RunBloom(cfg, &*rep.bloom);
     if (!s.ok()) fatal("bloom", s);
+  }
+  if (cfg.subcommand == "purge") {
+    Logf(cfg, "running purge (keys=" + std::to_string(cfg.n) +
+                  ", value=" + std::to_string(cfg.value_size) + "B)");
+    rep.purge.emplace();
+    lsm::Status s = RunPurge(cfg, &*rep.purge);
+    if (!s.ok()) fatal("purge", s);
   }
 
   RenderMarkdown(out, rep);

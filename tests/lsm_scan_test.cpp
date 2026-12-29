@@ -205,4 +205,63 @@ BOOST_AUTO_TEST_CASE(truncated_memtable_copy) {
   BOOST_TEST((vals == want_vals));
 }
 
+BOOST_AUTO_TEST_CASE(across_split_tables) {
+  testutil::TempDir dir;
+  Options opts;
+  opts.disable_auto_compaction = true;
+  opts.sync_mode = SyncMode::kNever;
+  opts.block_size = 128;
+  opts.max_table_bytes = 1024;
+  auto db = OpenDB(dir.path(), opts);
+  auto key = [](int i) { return Fmt("t%04d", i * 2); };  // even keys only: odd ones are gaps
+  Strs want, want_vals;
+  for (int i = 0; i < 300; i++) Must(db->Put(key(i), "old-value-old-value"), "Put");
+  Must(db->Flush(), "Flush");
+  Must(db->Compact(), "Compact");
+  BOOST_REQUIRE(db->GetStats().tables > 4);
+  // A newer table on top of the split run: overwrites, deletes and keys in the gaps.
+  for (int i = 0; i < 300; i += 25) Must(db->Put(key(i), "new"), "Put");
+  for (int i = 10; i < 300; i += 30) Must(db->Delete(key(i)), "Delete");
+  Must(db->Put("t0003", "gap"), "Put");
+  Must(db->Flush(), "Flush");
+  std::map<std::string, std::string> model;
+  for (int i = 0; i < 300; i++) model[key(i)] = "old-value-old-value";
+  for (int i = 0; i < 300; i += 25) model[key(i)] = "new";
+  for (int i = 10; i < 300; i += 30) model.erase(key(i));
+  model["t0003"] = "gap";
+  for (const auto& [k, v] : model) {
+    want.push_back(k);
+    want_vals.push_back(v);
+  }
+
+  for (int limit : {1, 3, 7, 50, 1000}) {
+    auto [keys, vals] = PageAll(*db, SO("", "", "", limit));
+    BOOST_TEST((keys == want), "limit " << limit);
+    BOOST_TEST((vals == want_vals), "limit " << limit);
+  }
+  // Start keys that fall between keys, so possibly between two tables of the run.
+  for (int start = 0; start < 600; start += 7) {
+    std::string s = Fmt("t%04d", start);
+    auto [keys, vals] = PageAll(*db, SO(s, "", "", 11));
+    Strs expect;
+    for (const auto& [k, v] : model) {
+      if (k >= s) expect.push_back(k);
+    }
+    BOOST_TEST((keys == expect), "start " << s);
+  }
+  // Prefix and end bound.
+  auto [pk, pv] = PageAll(*db, SO("", "", "t01", 4));
+  Strs expect;
+  for (const auto& [k, v] : model) {
+    if (k.rfind("t01", 0) == 0) expect.push_back(k);
+  }
+  BOOST_TEST((pk == expect));
+  auto [ek, ev] = PageAll(*db, SO("t0100", "t0300", "", 9));
+  expect.clear();
+  for (const auto& [k, v] : model) {
+    if (k >= "t0100" && k < "t0300") expect.push_back(k);
+  }
+  BOOST_TEST((ek == expect));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -48,7 +49,8 @@ class MemTable {
   MemTable& operator=(const MemTable&) = delete;
 
   // Apply inserts or overwrites every entry of one encoded batch payload. Invalid
-  // payloads return kCorrupt and change nothing.
+  // payloads return kCorrupt and change nothing. A purge mark is stored as a tombstone,
+  // and its key is also remembered in PurgeKeys.
   Status Apply(std::string_view payload);
 
   // Get looks up key (exact match). It returns true for tombstones too; *kind tells
@@ -69,6 +71,10 @@ class MemTable {
   int64_t Count() const { return count_.load(std::memory_order_relaxed); }
   size_t ArenaUsage() const { return arena_.MemoryUsage(); }
 
+  // PurgeKeys are the keys of all purge marks applied to this memtable, even when a later
+  // Put replaced the tombstone. Read it only once the memtable is immutable.
+  const std::set<std::string>& PurgeKeys() const { return purge_keys_; }
+
   // The WAL file that holds this memtable's writes.
   uint64_t wal_num = 0;
 
@@ -87,6 +93,7 @@ class MemTable {
   uint64_t rnd_;
   std::atomic<int64_t> size_{0};
   std::atomic<int64_t> count_{0};
+  std::set<std::string> purge_keys_;  // guarded by apply_mu_ while mutable
   mutable std::shared_mutex apply_mu_;
 };
 

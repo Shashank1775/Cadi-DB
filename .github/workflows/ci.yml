@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # CMakeLists.txt asks for Boost 1.86, which ubuntu-24.04 (1.83) does not have.
+  LINUX_PACKAGES: ninja-build libboost-json-dev libboost-test-dev
+
+jobs:
+  linux:
+    name: Linux build and test
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  macos:
+    name: macOS build and test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: brew install boost ninja
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  # The author develops on a Mac where these do not run, so CI is where they get exercised.
+  asan-ubsan:
+    name: AddressSanitizer and UBSan
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - name: Configure
+        run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCADICONT_SANITIZE=ON
+      - name: Build
+        run: cmake --build build-asan
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=0
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build-asan --output-on-failure
+
+  tsan:
+    name: ThreadSanitizer
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      # TSan cannot map its shadow memory when the kernel randomizes mmap addresses over
+      # more bits than it expects, which is the default on current runner images.
+      - name: Lower mmap randomization
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Configure
+        run: |
+          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -O1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build
+        run: cmake --build build-tsan --target lsm_test server_test
+      - name: Test
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: |
+          ./build-tsan/lsm_test
+          ./build-tsan/server_test
+
+  node-client:
+    name: Node client
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Test
+        working-directory: clients/node
+        run: npm test
+
+  site:
+    name: Site
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Install Boost headers
+        run: sudo apt-get update && sudo apt-get install -y libboost-dev libboost-json-dev
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: 7.0.5
+      - name: Install npm packages
+        working-directory: site
+        run: npm ci
+      - name: Build the engine for the browser
+        working-directory: site
+        run: npm run build:wasm
+      - name: Test
+        working-directory: site
+        run: npm test
+      - name: Build
+        working-directory: site
+        run: npm run build
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: docker build -t cadicont .
+      - name: Start it and wait until it is healthy
+        run: |
+          docker run -d --name db -p 7070:7070 cadicont
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' db)" = healthy ] && exit 0
+            sleep 1
+          done
+          docker logs db
+          exit 1

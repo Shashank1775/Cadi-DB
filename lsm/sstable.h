@@ -3,8 +3,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +44,11 @@ class TableWriter {
 
   int64_t EntryCount() const { return count_; }
 
+  // CurrentSize is the number of bytes the file would have if Finish added nothing:
+  // blocks already written plus the open block. Compaction uses it to decide when to
+  // start the next output table.
+  int64_t CurrentSize() const { return static_cast<int64_t>(offset_ + block_.size()); }
+
   // Finish writes the bloom block, index and footer, fsyncs and closes the file and
   // stores the file size in *size. On any error the file is removed. A table with zero
   // entries is never written.
@@ -72,6 +80,27 @@ class TableWriter {
 
 // EncodeIndex encodes an index block (without its CRC).
 std::string EncodeIndex(std::string_view smallest, const std::vector<BlockHandle>& handles);
+
+// RetiredTables tracks tables that were removed from the live version but whose file is
+// still open somewhere (a reader holds them). Purge waits on it, because an unlinked file
+// that is still open keeps its bytes.
+class RetiredTables {
+ public:
+  void Add(uint64_t num, uint64_t seq);
+  // Unlinked is called by ~Table once it has closed the file and tried to delete it.
+  void Unlinked(uint64_t num);
+  bool Contains(uint64_t num);
+
+  // WaitDrained blocks until no retired table with seq <= max_seq is left, or stop is set
+  // (call Wake after setting it). Returns true if drained.
+  bool WaitDrained(uint64_t max_seq, const std::atomic<bool>& stop);
+  void Wake();
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::map<uint64_t, uint64_t> seq_by_num_;  // file number -> seq
+};
 
 // Table is an open SSTable. It keeps its file open until destroyed; if it was marked
 // obsolete, the destructor also deletes the file. Tables are shared through
@@ -113,6 +142,7 @@ class Table {
   std::string bloom;  // whole bloom block (bitArray|k) without CRC; empty if none
   bool has_bloom = false;
   std::atomic<bool> obsolete{false};  // delete the file when the last reference goes
+  std::shared_ptr<RetiredTables> retired;  // told when the file of an obsolete table is gone
 
  private:
   Table() = default;
@@ -121,17 +151,30 @@ class Table {
 
 using TablePtr = std::shared_ptr<Table>;
 
-// Version is an immutable set of live tables sorted by seq DESCENDING (newest first).
+// Version is an immutable set of live tables sorted by seq DESCENDING (newest first),
+// and by smallest key ascending among tables with the same seq.
 struct Version {
   std::vector<TablePtr> tables;
 
-  // TierCounts returns counts per tier: index = tier, size = highest tier + 1.
+  // TierCounts returns counts of tables per tier: index = tier, size = highest tier + 1.
   std::vector<int64_t> TierCounts() const;
+
+  // RunCounts is like TierCounts but counts runs, that is, distinct seqs in a tier.
+  std::vector<int64_t> RunCounts() const;
 };
 
 using VersionPtr = std::shared_ptr<const Version>;
 
-// MakeVersion copies tables and sorts the copy by seq descending (stable).
+// NewRunIterator iterates the tables of one run, which the caller lists in ascending
+// key order with disjoint ranges, as one sorted stream positioned at the first entry
+// with key >= start. A table is opened (and its first block read) only when the
+// iteration reaches it. Tables whose largest key is below start are skipped unopened.
+std::unique_ptr<InternalIterator> NewRunIterator(std::vector<TablePtr> tables,
+                                                 std::string_view start);
+
+// MakeVersion copies tables and sorts the copy by seq descending, then by smallest key
+// ascending. Tables with one seq form a run (disjoint ranges), so within it this is key
+// order. Equal keys and seqs keep their input order.
 VersionPtr MakeVersion(std::vector<TablePtr> tables);
 
 }  // namespace lsm

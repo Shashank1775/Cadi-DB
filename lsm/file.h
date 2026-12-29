@@ -77,6 +77,25 @@ class WritableFile {
   size_t cap_;
 };
 
+// FileObserver is told about every change the engine makes to its files, right after the
+// change succeeds. The crash simulator (sim/sim_disk.h) uses it to know which bytes would
+// survive a power cut. Reads, the LOCK file and fsyncs of duplicate descriptors are not
+// reported. Calls come from whichever thread did the I/O.
+class FileObserver {
+ public:
+  virtual ~FileObserver() = default;
+  virtual void OnCreate(const std::string& path) = 0;  // created, or truncated to empty
+  virtual void OnAppend(const std::string& path, std::string_view data) = 0;
+  virtual void OnSync(const std::string& path) = 0;  // file contents are durable
+  virtual void OnRename(const std::string& from, const std::string& to) = 0;
+  virtual void OnRemove(const std::string& path) = 0;    // only when a file was removed
+  virtual void OnSyncDir(const std::string& dir) = 0;    // creates, renames, removes are durable
+};
+
+// SetFileObserver installs o for the whole process (null to remove it). For tests and
+// simulation: call it only while no database is open.
+void SetFileObserver(FileObserver* o);
+
 // ReadAt reads exactly n bytes at offset into dst. A short read (end of file) returns
 // kCorrupt with "unexpected end of file"; other failures return kIOError.
 Status ReadAt(int fd, uint64_t offset, size_t n, char* dst, std::string_view what);

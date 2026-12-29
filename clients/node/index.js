@@ -369,6 +369,25 @@ class CadiClient {
     }
   }
 
+  /**
+   * Deletes keys and removes every copy of them from the server's files (see
+   * docs/PURGE.md). Resolves only after the old files are gone. The receipt uses
+   * the server's snake_case field names, like stats(). Keys that do not exist are
+   * fine. The server accepts up to 10000 keys per call and a long purge may need
+   * a larger timeoutMs, so it uses the admin timeout.
+   * @param {string|string[]} keyOrKeys
+   * @returns {Promise<object>} The purge receipt.
+   */
+  async purge(keyOrKeys) {
+    const keys = Array.isArray(keyOrKeys) ? keyOrKeys : [keyOrKeys];
+    for (const k of keys) assertKey(k);
+    return this._json('POST', '/v1/purge', {
+      body: JSON.stringify({ keys, encoding: 'utf8' }),
+      contentType: 'application/json',
+      timeoutMs: this._adminTimeout(),
+    });
+  }
+
   /** @returns {Promise<object>} Server statistics. */
   async stats() {
     return this._json('GET', '/v1/stats');

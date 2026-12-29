@@ -65,7 +65,8 @@ struct Options {
   // Target data block size in bytes. Default 4096.
   int block_size = 0;
 
-  // A tier with >= tier_fanout tables is compacted. Default 4. 1 is treated as 2.
+  // A tier with >= tier_fanout sorted runs is compacted (one run may be several tables, see
+  // max_table_bytes). Default 4. 1 is treated as 2.
   int tier_fanout = 0;
 
   // Writers stall while a rotation is needed and this many immutable memtables are
@@ -78,6 +79,17 @@ struct Options {
 
   // Turns off the background compactor (manual Compact still works).
   bool disable_auto_compaction = false;
+
+  // Compaction splits its output into tables of roughly this many bytes, all with the
+  // same seq and tier and with disjoint key ranges (together they are one sorted run).
+  // It bounds how much Purge has to rewrite to remove one key. Default 32 MiB.
+  int64_t max_table_bytes = 0;
+
+  // Runs flushes and compactions on the calling thread, inside the write that caused
+  // them, instead of on background threads. The engine then starts no threads and does
+  // the same file operations in the same order every time, which the crash simulator
+  // and the WebAssembly build rely on. Not allowed with SyncMode::kInterval.
+  bool inline_background = false;
 
   // Background-event logs. Empty => discard.
   Logger logger;
@@ -106,6 +118,8 @@ struct ScanResult {
   std::string next;
 };
 
+class DB;
+
 // Batch is an ordered list of puts and deletes applied atomically by DB::Write.
 // Not safe for concurrent use. Within one batch, a later op on the same key wins.
 class Batch {
@@ -125,6 +139,11 @@ class Batch {
   int Deletes() const { return deletes_; }
 
  private:
+  friend class DB;  // DB::Impl::Purge appends purge marks, which users cannot create
+  friend struct DBTestPeer;
+
+  void PurgeMark(std::string_view key);
+
   std::string data_;
   int ops_ = 0;
   int puts_ = 0;
@@ -164,6 +183,7 @@ struct Stats {
   uint64_t flushes = 0;                   // memtables written to SSTables (incl. recovery flush)
   uint64_t compactions = 0;               // completed compactions (auto + manual)
   uint64_t compaction_bytes_written = 0;  // bytes of SSTables written by compaction
+  uint64_t purges = 0;                    // completed Purge calls
 
   // Read path counters (point lookups via Get only)
   uint64_t table_probes = 0;           // (Get, table) pairs whose [smallest,largest] contained the key
@@ -171,6 +191,30 @@ struct Stats {
   uint64_t bloom_negatives = 0;        // bloom said "definitely absent" => block read skipped
   uint64_t bloom_false_positives = 0;  // bloom said "maybe", block read, key absent from that table
   uint64_t table_block_reads = 0;      // data blocks read from disk by Get
+};
+
+// PurgedTable is one SSTable that Purge replaced.
+struct PurgedTable {
+  uint64_t old_num = 0;
+  uint64_t new_num = 0;  // 0 when nothing was left to write
+  int tier = 0;
+  int64_t old_bytes = 0;
+  int64_t new_bytes = 0;
+};
+
+// PurgeReceipt says what Purge did. It never contains the purged keys or values.
+struct PurgeReceipt {
+  int64_t keys = 0;              // distinct keys requested
+  int64_t versions_removed = 0;  // table entries dropped: old values and tombstones
+  int64_t tables_checked = 0;    // live tables at or below the purge point
+  int64_t tables_ruled_out = 0;  // of those, skipped without reading a data block
+  std::vector<PurgedTable> rewritten;
+  std::vector<std::string> files_removed;  // names of the logs and tables deleted
+  int64_t bytes_read = 0;     // size of the tables that were rewritten
+  int64_t bytes_written = 0;  // size of their replacements
+  int64_t live_bytes = 0;     // size of all live tables when the rewrite started, which is
+                              // what a full Compact would have had to read
+  std::chrono::microseconds elapsed{0};
 };
 
 // DB is an open database. Create one with DB::Open.
@@ -209,10 +253,21 @@ class DB {
   // memtable that was already immutable have been written to SSTables.
   Status Flush();
 
-  // Compact calls Flush, then merges ALL live tables into a single table (dropping
+  // Compact calls Flush, then merges ALL live tables into a single sorted run (dropping
   // tombstones and shadowed versions) and blocks until it is installed. No-op with 0
   // tables. Never runs concurrently with auto-compaction.
   Status Compact();
+
+  // Purge deletes keys and removes every copy of them, and of every value they ever had,
+  // from every file the database owns. It returns OK only after the old files have been
+  // unlinked, the directory fsynced and the result checked; *receipt (may be null) says
+  // what was done. Keys that do not exist are fine.
+  //
+  // Purge is all or nothing: after a crash at any point, Open leaves either the keys as
+  // they were or no trace of them. It is durable in every SyncMode. A Put of the same
+  // key that commits after the purge began is kept. See docs/PURGE.md, which also lists
+  // what Purge does not cover (memory, backups, blocks an SSD has remapped).
+  Status Purge(const std::vector<std::string>& keys, PurgeReceipt* receipt);
 
   // SetBloomEnabled toggles use of bloom filters on the Get path at runtime. Filters
   // are still written for new tables. Default after Open: enabled.
@@ -232,6 +287,8 @@ class DB {
   class Impl;
 
  private:
+  friend struct DBTestPeer;  // tests reach Impl through it
+
   explicit DB(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };

@@ -22,9 +22,14 @@ The stem is parsed as an unsigned decimal number; files that don't match are ign
 
 ```
 entry := kind:u8 | uvarint(len(key)) | uvarint(len(value)) | key | value
-kind  := 0 (delete/tombstone) | 1 (put)
+kind  := 0 (delete/tombstone) | 1 (put) | 2 (purge mark, WAL only)
 ```
-For a delete, `len(value) = 0` and no value bytes follow.
+For a delete or a purge mark, `len(value) = 0` and no value bytes follow.
+
+A purge mark (kind 2) says "purge this key" (see [PURGE.md](PURGE.md)). It appears only in WAL
+payloads. Replay applies it to the memtable as a tombstone and remembers the key as a pending
+purge (section 6). A data block of an SSTable never contains kind 2: writers refuse to write it
+and readers treat it as corruption. Users cannot create one through `Batch`.
 
 ## 3. WAL record framing
 
@@ -86,7 +91,20 @@ continues with the next WAL file (oldest-first by number).
 - `version`: format version, always `1` (Open rejects others as corrupt).
 - `next_file_num`: next unused file number at write time.
 - `tables`: every live table, sorted by `seq` descending. `num` = file number, `seq` = shadowing
-  order (higher = newer), `tier` = size tier (0 = fresh flush).
+  order (higher = newer), `tier` = size tier (0 = fresh flush). Several tables may share a `seq`
+  and `tier`: compaction splits its output into tables of about `max_table_bytes`, and together
+  they are one sorted *run*. The tables of a run have disjoint key ranges, so at most one of them
+  can hold a given key, and any table of a newer `seq` shadows all of them. Within one `seq` the
+  list is ordered by smallest key. Tier 0 tables come from single flushes and are never split.
+- `purges` (optional): `"purges":[{"key":"6b6579","seq":40}]`, the purges that are marked but not yet
+  carried out. `key` is the key in lowercase hex (never empty), `seq` is the `seq` of the table the
+  mark was flushed into: no table with `seq <=` that value may keep an entry for the key, except
+  that the table with exactly that `seq` keeps a put (it was written after the mark). The array
+  is written only when it is not empty, sorted by key, so a MANIFEST without pending purges is
+  byte for byte what older versions wrote. A key listed twice keeps the highest `seq`; a
+  malformed entry (not an object, bad hex, missing or non-numeric `seq`) makes Open fail as
+  corrupt. When a compaction removes the table with a pending purge's `seq`, the purge takes the
+  `seq` of the compaction's output in the same MANIFEST write.
 - Atomic write: write `MANIFEST.tmp` → `fsync` → close → `rename` to `MANIFEST` → `fsync` the directory.
 - Missing `MANIFEST` = empty table set (new database).
 
@@ -97,12 +115,20 @@ continues with the next WAL file (oldest-first by number).
 3. List the directory: delete every `*.sst` not in the manifest (orphans from crashed
    flush/compaction); collect `*.log` numbers.
 4. `nextFileNum = max(manifest.next_file_num, highestFileNumberSeen + 1, 1)`.
-5. Replay all WALs oldest-first into one memtable (see the torn-tail rules in section 3).
-6. If that memtable is non-empty: write it as an SST (new file number, `seq = num`, tier 0),
-   commit MANIFEST (Flushes++).
-7. Delete all replayed WAL files. Create a fresh WAL with a new file number. Write the MANIFEST
-   (always at least once during Open so a new DB has one).
-8. Start the flusher, syncer (`interval` sync mode only) and compactor threads; nudge the compactor.
+5. Replay all WALs oldest-first into one memtable (see the torn-tail rules in section 3). Keys of
+   purge marks (kind 2) are collected as well.
+6. If that memtable is non-empty: write it as an SST (new file number, `seq = num`, tier 0) and
+   commit MANIFEST (Flushes++). The same MANIFEST write adds a pending purge `{key, seq = num}` for
+   every mark. Only then are the logs deleted, so a mark is never only in a log that is about to go.
+7. Delete all replayed WAL files. Create a fresh WAL with a new file number.
+8. Carry out every pending purge, those just added and those that were already in the MANIFEST:
+   for each table with `seq <=` the purge's `seq` whose key range, bloom filter and data block say
+   it holds the key, write a copy of the table without the key (same `seq` and tier, new file
+   number; no file if nothing is left), then commit one MANIFEST that swaps the tables and clears
+   the purges. The replaced files are unlinked as soon as nothing holds them. Then write the
+   MANIFEST once more (always at least once during Open so a new DB has one). This last write ends
+   with a directory fsync, which makes the unlinks durable before Open returns.
+9. Start the flusher, syncer (`interval` sync mode only) and compactor threads; nudge the compactor.
 
 ## 7. Durability notes
 
@@ -114,5 +140,12 @@ continues with the next WAL file (oldest-first by number).
 - `never`: no fsync on the write path or at rotation.
 - In every mode, `Close` fsyncs the active WAL, SSTables are fsynced before a MANIFEST references them,
   and the MANIFEST is replaced atomically (section 5).
+- `Purge` writes its mark with an fsync in every mode, and in `interval` and `never` also fsyncs the
+  directory so the log's name is durable.
+- If the MANIFEST write fails after its rename, the file on disk may already list the new tables.
+  The engine then leaves them in place; recovery removes any table the MANIFEST does not list.
+- This is a compatible extension: a data directory written without purges is unchanged, and the
+  engine opens directories written before purges existed. An older engine that opens a directory
+  with pending purges ignores the field and so would not finish them.
 - On macOS every fsync is `fcntl(F_FULLFSYNC)`, which also flushes the drive's write cache.
 

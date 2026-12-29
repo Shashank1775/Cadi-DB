@@ -427,8 +427,8 @@ void HttpServer::HandleConn(int fd, uint64_t id) {
         keep_alive = false;
       } else {
         auto expect = hdr[http::field::expect];
-        if (version >= 11 && strncasecmp(expect.data(), "100-continue", expect.size()) == 0 &&
-            expect.size() == 12) {
+        if (version >= 11 && expect.size() == 12 &&
+            strncasecmp(expect.data(), "100-continue", expect.size()) == 0) {
           static constexpr char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
           if (!stream.WriteAll(kContinue, sizeof kContinue - 1, ec)) break;
         }

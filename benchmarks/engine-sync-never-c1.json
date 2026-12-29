@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "timestamp": "2026-12-29T00:12:16Z",
+  "compiler": "clang 16.0.0",
+  "os": "darwin",
+  "arch": "arm64",
+  "num_cpu": 8,
+  "config": {
+    "subcommand": "engine",
+    "n": 200000,
+    "c": 1,
+    "value_size": 100,
+    "sync": "never",
+    "quick": false,
+    "seed": 1,
+    "tables": 16
+  },
+  "engine": {
+    "write": {
+      "ops": 200000,
+      "seconds": 0.485588583,
+      "ops_per_sec": 411871.2980531505,
+      "p50_us": 1.875,
+      "p95_us": 2.458,
+      "p99_us": 4.292,
+      "max_us": 9318.792,
+      "errors": 0
+    },
+    "read": {
+      "ops": 200000,
+      "seconds": 0.308016833,
+      "ops_per_sec": 649315.1625904809,
+      "p50_us": 1.541,
+      "p95_us": 1.833,
+      "p99_us": 2.708,
+      "max_us": 11.25,
+      "errors": 0
+    }
+  }
+}

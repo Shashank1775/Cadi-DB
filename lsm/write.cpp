@@ -35,7 +35,7 @@ Status DB::Impl::Put(std::string_view key, std::string_view value) {
   b.Put(key, value);
   Writer w;
   w.batch = &b;
-  return Submit(&w);
+  return SubmitWrite(&w);
 }
 
 Status DB::Impl::Delete(std::string_view key) {
@@ -46,7 +46,7 @@ Status DB::Impl::Delete(std::string_view key) {
   b.Delete(key);
   Writer w;
   w.batch = &b;
-  return Submit(&w);
+  return SubmitWrite(&w);
 }
 
 Status DB::Impl::Write(const Batch& b) {
@@ -56,7 +56,34 @@ Status DB::Impl::Write(const Batch& b) {
   if (!s.ok()) return s;
   Writer w;
   w.batch = &b;
-  return Submit(&w);
+  return SubmitWrite(&w);
+}
+
+Status DB::Impl::SubmitWrite(Writer* w) {
+  Status s = Submit(w);
+  if (s.ok() && opts_.inline_background && ImmPending()) RunBackgroundInline();
+  return s;
+}
+
+bool DB::Impl::ImmPending() const {
+  std::lock_guard l(mu_);
+  return !imm_.empty();
+}
+
+// RunBackgroundInline does one round of what FlusherLoop and CompactorLoop do, on the
+// calling thread. Concurrent callers are safe: FlushPending serializes on flush_mu_ and
+// compactions on compact_mu_.
+void DB::Impl::RunBackgroundInline() {
+  FlushPending();
+  if (opts_.disable_auto_compaction) return;
+  Status s;
+  {
+    std::lock_guard cl(compact_mu_);
+    s = RunAutoCompactions();
+  }
+  if (!s.ok() && !s.Is(Code::kAborted) && !s.Is(Code::kClosed)) {
+    SetBgErr(s.WithContext("lsm: compaction"));
+  }
 }
 
 Status DB::Impl::Flush() {
@@ -65,7 +92,11 @@ Status DB::Impl::Flush() {
   w.rotate = true;
   Status s = Submit(&w);
   if (!s.ok()) return s;
-  flush_signal_.Notify();
+  if (opts_.inline_background) {
+    RunBackgroundInline();
+  } else {
+    flush_signal_.Notify();
+  }
 
   std::unique_lock l(mu_);
   uint64_t target = imm_pushed_;
@@ -161,9 +192,12 @@ Status DB::Impl::WriteGroup(const std::vector<Writer*>& group, MemTable* mem) {
     CounterSet::Add(c.wal_bytes, total);
     if (s.ok()) s = wal_->Flush();
     if (s.ok()) {
-      if (opts_.sync_mode == SyncMode::kAlways) {
+      bool force = false;
+      for (Writer* x : group) force = force || x->force_sync;
+      if (opts_.sync_mode == SyncMode::kAlways || force) {
         s = wal_->Sync();
         CounterSet::Add(c.wal_syncs);
+        if (s.ok() && opts_.sync_mode != SyncMode::kAlways) wal_dirty_ = false;
       } else {
         wal_dirty_ = true;
       }
@@ -196,8 +230,13 @@ Status DB::Impl::WriteGroup(const std::vector<Writer*>& group, MemTable* mem) {
 // MakeRoomForWrite stalls while L0 is full, or while the immutable queue is full and
 // a rotation is needed, then rotates the memtable if it is due (or forced and
 // non-empty). mu_ is held on entry and on return.
+//
+// In inline mode there is nobody to wait for: the caller does the flush and compactions
+// itself (with mu_ released) and looks again. If that did not help, a full L0 is ignored
+// because nothing can shrink it, and a full immutable queue is an error.
 Status DB::Impl::MakeRoomForWrite(std::unique_lock<std::mutex>& l, bool force) {
   bool stalled = false;
+  bool worked_inline = false;
   for (;;) {
     if (closed_) return Status::Closed();
     if (!bg_err_.ok()) return bg_err_;
@@ -206,6 +245,7 @@ Status DB::Impl::MakeRoomForWrite(std::unique_lock<std::mutex>& l, bool force) {
       if (t->tier == 0) l0++;
     }
     bool l0_stop = !opts_.disable_auto_compaction && l0 >= opts_.l0_stop_writes;
+    if (worked_inline) l0_stop = false;
     // Overwrites keep the accounted size flat while the arena keeps growing, so the
     // arena's real footprint also forces a rotation.
     bool need_rotate =
@@ -214,6 +254,14 @@ Status DB::Impl::MakeRoomForWrite(std::unique_lock<std::mutex>& l, bool force) {
         (force && mem_->Count() > 0);
     bool imm_full =
         need_rotate && static_cast<int>(imm_.size()) >= opts_.max_immutable_memtables;
+    if ((l0_stop || imm_full) && opts_.inline_background) {
+      if (worked_inline) return Status::IOError("lsm: inline mode could not make room");
+      worked_inline = true;
+      l.unlock();
+      RunBackgroundInline();
+      l.lock();
+      continue;
+    }
     if (l0_stop || imm_full) {
       if (!stalled) {
         stalled = true;
@@ -287,35 +335,47 @@ Status DB::Impl::Rotate(std::unique_lock<std::mutex>& l) {
 // SyncerLoop fsyncs the WAL every sync_interval when unsynced bytes exist, plus any
 // work queued by rotations. The fsyncs run on duplicate descriptors without
 // wal_mu_, so commit groups keep going while the disk works (and a rotation may
-// close the original descriptor meanwhile).
+// close the original descriptor meanwhile). sync_work_mu_ covers each round, so that
+// SyncPending can wait for the descriptors of a round in flight to be closed.
 void DB::Impl::SyncerLoop() {
   std::unique_lock l(syncer_mu_);
   for (;;) {
-    if (syncer_cv_.wait_for(l, opts_.sync_interval, [&] { return stop_ || sync_now_; }) && stop_) return;
+    if (syncer_cv_.wait_for(l, opts_.sync_interval, [&] { return stop_ || sync_now_; }) &&
+        stop_) {
+      return;
+    }
     sync_now_ = false;
     l.unlock();
-    Status s = SyncPending();
-    int fd = -1;
     {
-      std::lock_guard wl(wal_mu_);
-      if (wal_dirty_ && wal_) {
-        fd = ::dup(wal_->fd());
-        if (fd < 0 && s.ok()) s = Status::FromErrno("dup wal", errno);
-        wal_dirty_ = false;
+      std::lock_guard round(sync_work_mu_);
+      Status s = SyncPendingLocked();
+      int fd = -1;
+      {
+        std::lock_guard wl(wal_mu_);
+        if (wal_dirty_ && wal_) {
+          fd = ::dup(wal_->fd());
+          if (fd < 0 && s.ok()) s = Status::FromErrno("dup wal", errno);
+          wal_dirty_ = false;
+        }
       }
+      if (fd >= 0) {
+        Status ss = SyncFd(fd, "wal");
+        ::close(fd);
+        CounterSet::Add(ctr_.Local().wal_syncs);
+        if (s.ok()) s = ss;
+      }
+      if (!s.ok()) SetBgErr(s.WithContext("lsm: wal sync"));
     }
-    if (fd >= 0) {
-      Status ss = SyncFd(fd, "wal");
-      ::close(fd);
-      CounterSet::Add(ctr_.Local().wal_syncs);
-      if (s.ok()) s = ss;
-    }
-    if (!s.ok()) SetBgErr(s.WithContext("lsm: wal sync"));
     l.lock();
   }
 }
 
 Status DB::Impl::SyncPending() {
+  std::lock_guard round(sync_work_mu_);
+  return SyncPendingLocked();
+}
+
+Status DB::Impl::SyncPendingLocked() {
   std::vector<int> fds;
   bool dir = false;
   {
