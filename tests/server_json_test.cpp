@@ -1,6 +1,8 @@
 #include <boost/test/unit_test.hpp>
 
 #include "server/handler.h"
+#include <cstdio>
+
 #include "server/json.h"
 #include "server/util.h"
 

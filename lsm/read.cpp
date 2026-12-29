@@ -1,6 +1,8 @@
 // The read path: point lookups and range scans.
 
 #include "lsm/bloom.h"
+#include <algorithm>
+
 #include "lsm/coding.h"
 #include "lsm/db_impl.h"
 
