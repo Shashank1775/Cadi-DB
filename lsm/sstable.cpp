@@ -328,6 +328,11 @@ void RetiredTables::Unlinked(uint64_t num) {
   cv_.notify_all();
 }
 
+bool RetiredTables::Contains(uint64_t num) {
+  std::lock_guard l(mu_);
+  return seq_by_num_.count(num) != 0;
+}
+
 bool RetiredTables::WaitDrained(uint64_t max_seq, const std::atomic<bool>& stop) {
   std::unique_lock l(mu_);
   auto drained = [&] {

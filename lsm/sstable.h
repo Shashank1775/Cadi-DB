@@ -87,7 +87,9 @@ std::string EncodeIndex(std::string_view smallest, const std::vector<BlockHandle
 class RetiredTables {
  public:
   void Add(uint64_t num, uint64_t seq);
-  void Unlinked(uint64_t num);  // called by ~Table after the file is gone
+  // Unlinked is called by ~Table once it has closed the file and tried to delete it.
+  void Unlinked(uint64_t num);
+  bool Contains(uint64_t num);
 
   // WaitDrained blocks until no retired table with seq <= max_seq is left, or stop is set
   // (call Wake after setting it). Returns true if drained.

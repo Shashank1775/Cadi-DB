@@ -148,6 +148,10 @@ class DB::Impl {
     int64_t live_bytes = 0;
   };
   Status RewritePending(RewriteResult* r);
+  // RemoveStrays deletes the tables and logs numbered below `below` that nothing uses any
+  // more, and fails if it cannot. There are none unless deleting a file failed before. The
+  // caller makes sure that no file with such a number is still being written.
+  Status RemoveStrays(uint64_t below, std::vector<std::string>* removed);
   // CheckPurged looks at the disk once more: the replaced tables and the given logs must
   // be gone, and no live table may still hold a purged key. It never puts a key in its error.
   Status CheckPurged(const RewriteResult& r, const std::vector<std::string>& logs);

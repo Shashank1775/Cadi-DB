@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <set>
 
 #include "lsm/bloom.h"
 #include "lsm/coding.h"
@@ -165,6 +166,35 @@ Status DB::Impl::RewritePending(RewriteResult* r) {
   return Status::OK();
 }
 
+Status DB::Impl::RemoveStrays(uint64_t below, std::vector<std::string>* removed) {
+  std::vector<std::string> names;
+  Status s = ListDir(dir_, &names);
+  if (!s.ok()) return s;
+  // The directory is listed first: a file that is live or retired now was so then, or has
+  // been deleted properly since. InstallVersion retires a table before it leaves current_.
+  std::set<uint64_t> live;
+  {
+    std::lock_guard l(mu_);
+    if (!current_) return Status::Closed();
+    for (const TablePtr& t : current_->tables) live.insert(t->num);
+    if (mem_) live.insert(mem_->wal_num);
+    for (const auto& m : imm_) live.insert(m->wal_num);
+  }
+  for (const std::string& name : names) {
+    uint64_t num = 0;
+    std::string ext;
+    if (!ParseFileName(name, &num, &ext) || num >= below) continue;
+    if (live.count(num) || retired_->Contains(num)) continue;
+    std::string path = JoinPath(dir_, name);
+    if (!FileExists(path)) continue;
+    s = RemoveFile(path);
+    if (!s.ok()) return s;
+    Log("lsm: removed leftover file " + name);
+    if (removed != nullptr) removed->push_back(name);
+  }
+  return Status::OK();
+}
+
 Status DB::Impl::CheckPurged(const RewriteResult& r, const std::vector<std::string>& logs) {
   auto leftover = [&](const std::string& name) { return FileExists(JoinPath(dir_, name)); };
   for (const std::string& n : r.old_files) {
@@ -217,6 +247,9 @@ Status DB::Impl::Purge(const std::vector<std::string>& keys, PurgeReceipt* recei
   const auto start = std::chrono::steady_clock::now();
   std::lock_guard purge_lock(purge_mu_);
   if (closed_flag_.load()) return Status::Closed();
+  // Whatever creates a file with a lower number is done before step 4 (the flush and the
+  // compaction lock wait for it), so by then such a file is live, retired or a leftover.
+  const uint64_t first_new_file = next_file_num_.load();
 
   // The logs that exist around the mark all hold values the purge must remove. Look before
   // and after: a log created or deleted in between is covered by one of the two.
@@ -267,6 +300,11 @@ Status DB::Impl::Purge(const std::vector<std::string>& keys, PurgeReceipt* recei
     s = SyncPending();
     if (!s.ok()) return s;
   }
+  // Nothing reports a table that could not be deleted, now or in an earlier compaction, and
+  // it may hold the keys. Delete it, or fail.
+  std::vector<std::string> strays;
+  s = RemoveStrays(first_new_file, &strays);
+  if (!s.ok()) return s.WithContext("lsm: purge");
 
   // 5. Make the unlinks durable and look again. A log that is still the active one has
   // been created since the mark (the memtable that held the mark was rotated and flushed).
@@ -300,6 +338,10 @@ Status DB::Impl::Purge(const std::vector<std::string>& keys, PurgeReceipt* recei
     receipt->files_removed = logs;
     receipt->files_removed.insert(receipt->files_removed.end(), r.old_files.begin(),
                                   r.old_files.end());
+    for (const std::string& n : strays) {
+      auto& f = receipt->files_removed;
+      if (std::find(f.begin(), f.end(), n) == f.end()) f.push_back(n);
+    }
     receipt->bytes_read = r.bytes_read;
     receipt->bytes_written = r.bytes_written;
     receipt->live_bytes = r.live_bytes;

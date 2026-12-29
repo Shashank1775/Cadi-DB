@@ -245,6 +245,7 @@ Status DB::Impl::Recover() {
   {
     RewriteResult r;
     s = RewritePending(&r);
+    if (s.ok() && !r.handled.empty()) s = RemoveStrays(next_file_num_.load(), nullptr);
     if (!s.ok()) return s;
   }
   // This MANIFEST write ends with a directory fsync, which makes the unlinks above (and

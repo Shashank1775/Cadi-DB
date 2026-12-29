@@ -1,3 +1,6 @@
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
@@ -1049,6 +1052,100 @@ BOOST_AUTO_TEST_CASE(directory_with_a_trailing_slash) {
   BOOST_TEST(saw_log);
   RequireAbsent(tmp.path(), v, "value");
 }
+
+// A compaction does not notice when deleting an old table fails, so the purge has to find the
+// file by itself.
+BOOST_AUTO_TEST_CASE(removes_a_table_that_was_left_behind) {
+  testutil::TempDir dir, aside;
+  Options o = Small();
+  o.disable_auto_compaction = true;
+  auto db = OpenDB(dir.path(), o);
+  Rng rng(26);
+  std::string k = NewKey(rng), v = NewValue(rng);
+  Must(db->Put(k, v), "Put");
+  Must(db->Flush(), "Flush");
+  auto tables = testutil::Glob(dir.path(), ".sst");
+  BOOST_TEST_REQUIRE(tables.size() == 1u);
+  std::string name = std::filesystem::path(tables[0]).filename().string();
+  std::filesystem::copy_file(tables[0], aside.Sub(name));
+  Must(db->Put(k, NewValue(rng)), "Put");
+  Must(db->Compact(), "Compact");
+  BOOST_TEST_REQUIRE(!std::filesystem::exists(dir.Sub(name)));
+  std::filesystem::copy_file(aside.Sub(name), dir.Sub(name));
+  RequirePresent(dir.path(), v, "left behind");
+
+  PurgeReceipt r;
+  Must(db->Purge({k}, &r), "Purge");
+  RequireAbsent(dir.path(), v, "value");
+  RequireAbsent(dir.path(), k, "key");
+  BOOST_TEST(std::count(r.files_removed.begin(), r.files_removed.end(), name) == 1);
+}
+
+BOOST_AUTO_TEST_CASE(no_receipt_while_an_old_table_cannot_be_deleted) {
+  // The database keeps reading the table through its open file, while its name now belongs to
+  // a directory, which unlink refuses to remove.
+  testutil::TempDir dir, aside;
+  Options o = Small();
+  o.disable_auto_compaction = true;
+  auto db = OpenDB(dir.path(), o);
+  Rng rng(27);
+  std::string k = NewKey(rng), v = NewValue(rng);
+  Must(db->Put(k, v), "Put");
+  Fill(*db, rng, 5);
+  Must(db->Flush(), "Flush");
+  auto tables = testutil::Glob(dir.path(), ".sst");
+  BOOST_TEST_REQUIRE(tables.size() == 1u);
+  std::string name = std::filesystem::path(tables[0]).filename().string();
+  std::filesystem::rename(tables[0], aside.Sub(name));
+  std::filesystem::create_directory(dir.Sub(name));
+
+  for (int i = 0; i < 3; i++) {
+    PurgeReceipt r;
+    r.keys = -1;
+    Status s = db->Purge({k}, &r);
+    BOOST_TEST(!s.ok(), "attempt " << i << " returned OK");
+    BOOST_TEST(r.keys == -1);
+    BOOST_TEST(s.ToString().find(k) == std::string::npos);
+    BOOST_TEST(IsNotFound(*db, k));
+  }
+  // Now the delete can work, and so does the retry, without reopening.
+  std::filesystem::remove(dir.Sub(name));
+  std::filesystem::rename(aside.Sub(name), dir.Sub(name));
+  RequirePresent(dir.path(), v, "still there");
+  Must(db->Purge({k}, nullptr), "Purge");
+  RequireAbsent(dir.path(), v, "value");
+  RequireAbsent(dir.path(), k, "key");
+}
+
+#ifdef __APPLE__
+BOOST_AUTO_TEST_CASE(open_fails_while_an_old_table_cannot_be_deleted) {
+  // An immutable file can be read but not deleted.
+  testutil::TempDir dir;
+  Options o = Small();
+  o.disable_auto_compaction = true;
+  auto db = OpenDB(dir.path(), o);
+  Rng rng(28);
+  std::string k = NewKey(rng), v = NewValue(rng);
+  Must(db->Put(k, v), "Put");
+  Must(db->Flush(), "Flush");
+  auto tables = testutil::Glob(dir.path(), ".sst");
+  BOOST_TEST_REQUIRE(tables.size() == 1u);
+  Must(DBTestPeer::Mark(*db, {k}), "Mark");
+  db.reset();
+
+  BOOST_TEST_REQUIRE(::chflags(tables[0].c_str(), UF_IMMUTABLE) == 0);
+  for (int i = 0; i < 2; i++) {
+    std::unique_ptr<DB> again;
+    BOOST_TEST(!DB::Open(dir.path(), o, &again).ok(), "attempt " << i << " returned OK");
+  }
+  RequirePresent(dir.path(), v, "still there");
+  BOOST_TEST_REQUIRE(::chflags(tables[0].c_str(), 0) == 0);
+  db = OpenDB(dir.path(), o);
+  BOOST_TEST(IsNotFound(*db, k));
+  RequireAbsent(dir.path(), v, "value");
+  RequireAbsent(dir.path(), k, "key");
+}
+#endif
 
 // CheckPurged is what makes the receipt trustworthy, so it has to be able to fail.
 BOOST_AUTO_TEST_CASE(check_catches_leftovers) {
