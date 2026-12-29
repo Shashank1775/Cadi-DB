@@ -28,7 +28,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND NOT APPLE)
 endif()
 
 find_package(Threads REQUIRED)
-find_package(Boost 1.83 CONFIG REQUIRED COMPONENTS json)
+find_package(Boost 1.86 CONFIG REQUIRED COMPONENTS json)
 
 # Storage engine.
 add_library(lsm STATIC
@@ -96,7 +96,7 @@ add_executable(cadibench tools/cadibench/main.cpp)
 target_link_libraries(cadibench PRIVATE cadibench_lib)
 
 if(CADICONT_TESTS)
-  find_package(Boost 1.83 CONFIG REQUIRED COMPONENTS unit_test_framework)
+  find_package(Boost 1.86 CONFIG REQUIRED COMPONENTS unit_test_framework)
   enable_testing()
 
   add_executable(lsm_test

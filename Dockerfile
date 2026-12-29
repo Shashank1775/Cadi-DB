@@ -1,7 +1,7 @@
 FROM debian:trixie AS build
 ARG VERSION=0.1.0
 RUN apt-get update \
- && apt-get install -y --no-install-recommends g++ cmake ninja-build libboost-all-dev \
+ && apt-get install -y --no-install-recommends g++ cmake ninja-build libboost1.88-dev libboost-json1.88-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .

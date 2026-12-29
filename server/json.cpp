@@ -5,7 +5,6 @@
 #include <cmath>
 
 #include <boost/json/parse.hpp>
-#include <boost/version.hpp>
 
 #include "server/util.h"
 
@@ -189,9 +188,7 @@ JsonWriter& JsonWriter::Double(double v) {
 bool ParseJsonBody(std::string_view body, json::value* out, std::string* err) {
   json::parse_options opts;
   opts.allow_invalid_utf8 = true;
-#if BOOST_VERSION >= 108300
-  opts.allow_invalid_utf16 = true;  // lone surrogate escapes become U+FFFD
-#endif
+  opts.allow_invalid_utf16 = true;  // lone surrogate escapes become U+FFFD (Boost 1.86)
   boost::system::error_code ec;
   *out = json::parse(body, ec, json::storage_ptr(), opts);
   if (ec) {
